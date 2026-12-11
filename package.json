@@ -1,0 +1,46 @@
+{
+  "name": "nexus-codex-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted gateway for managing authorized ChatGPT subscription accounts and integrating OpenAI Codex App Server",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/with-env.mjs -r --if-present build",
+    "dev": "node scripts/with-env.mjs -r --parallel --if-present dev",
+    "lint": "pnpm -r --if-present lint",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test",
+    "db:generate": "node scripts/with-env.mjs --filter @nexus/database generate",
+    "db:migrate": "node scripts/with-env.mjs --filter @nexus/database migrate:dev",
+    "db:migrate:deploy": "node scripts/with-env.mjs --filter @nexus/database migrate:deploy"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/client",
+      "@prisma/engines",
+      "esbuild",
+      "msgpackr-extract",
+      "prisma",
+      "sharp",
+      "@tailwindcss/oxide"
+    ]
+  },
+  "dependencies": {
+    "@openai/codex": "0.166.0"
+  }
+}

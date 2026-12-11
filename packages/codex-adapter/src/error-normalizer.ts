@@ -1,0 +1,68 @@
+import { redactSecrets } from '@nexus/security';
+import { ErrorCode, GatewayError } from '@nexus/shared';
+
+export function normalizeCodexError(err: unknown): GatewayError {
+  if (err instanceof GatewayError) return err;
+
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeMessage = redactSecrets(rawMessage);
+  const lower = safeMessage.toLowerCase();
+
+  if (lower.includes('rate limit') || lower.includes('429') || lower.includes('quota')) {
+    return new GatewayError({
+      code: ErrorCode.RATE_LIMITED,
+      message: 'Provider rate limit reached for this ChatGPT account.',
+      statusCode: 429,
+      retryable: true,
+      suggestedAction: 'Wait until the provider rate-limit window resets before resuming queued tasks.',
+    });
+  }
+
+  if (lower.includes('unauthorized') || lower.includes('401') || lower.includes('token expired')) {
+    return new GatewayError({
+      code: ErrorCode.EXPIRED_OAUTH_AUTH,
+      message: 'ChatGPT OAuth authorization expired or was rejected.',
+      statusCode: 401,
+      retryable: false,
+      suggestedAction: 'Re-authenticate the ChatGPT account via Sign in with ChatGPT.',
+    });
+  }
+
+  if (lower.includes('model') && (lower.includes('unsupported') || lower.includes('not found') || lower.includes('-32600'))) {
+    return new GatewayError({
+      code: ErrorCode.UNSUPPORTED_MODEL,
+      message: 'The selected model is not supported for this subscription plan.',
+      statusCode: 400,
+      retryable: false,
+      suggestedAction: 'Refresh available models and choose a supported model.',
+    });
+  }
+
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return new GatewayError({
+      code: ErrorCode.NETWORK_TIMEOUT,
+      message: 'Codex App Server request timed out.',
+      statusCode: 504,
+      retryable: true,
+      suggestedAction: 'Retry the request or increase CODEX_REQUEST_TIMEOUT_MS.',
+    });
+  }
+
+  if (lower.includes('enoent') || lower.includes('spawn') || lower.includes('exited')) {
+    return new GatewayError({
+      code: ErrorCode.CODEX_UNAVAILABLE,
+      message: 'Codex App Server process is unavailable.',
+      statusCode: 503,
+      retryable: true,
+      suggestedAction: 'Verify @openai/codex is installed and reachable at CODEX_BIN_PATH.',
+    });
+  }
+
+  return new GatewayError({
+    code: ErrorCode.INTERNAL_ERROR,
+    message: safeMessage || 'Unexpected Codex App Server error.',
+    statusCode: 500,
+    retryable: false,
+    suggestedAction: 'Inspect gateway logs for the corresponding request ID.',
+  });
+}

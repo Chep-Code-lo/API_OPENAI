@@ -1,0 +1,460 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum AccountStatus {
+  CONNECTED
+  AVAILABLE
+  RATE_LIMITED
+  REAUTH_REQUIRED
+  DISCONNECTED
+  ERROR
+  DISABLED
+  UNKNOWN
+}
+
+enum SubscriptionPlan {
+  PLUS
+  PRO
+  FREE
+  TEAM
+  ENTERPRISE
+  UNKNOWN
+}
+
+enum TurnStatus {
+  PENDING
+  STREAMING
+  COMPLETED
+  INTERRUPTED
+  FAILED
+}
+
+enum JobStatus {
+  QUEUED
+  ACTIVE
+  PAUSED_RATE_LIMIT
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         UserRole @default(MEMBER)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sessions         ApplicationSession[]
+  teamMemberships  TeamMember[]
+  invitationsSent  Invitation[]         @relation("InvitedBy")
+  oauthConnections OAuthConnection[]
+  codexAccounts    CodexAccount[]
+  codexThreads     CodexThread[]
+  requestLogs      RequestLog[]
+  jobs             Job[]
+  auditLogs        AuditLog[]
+  notifications    Notification[]
+  apiKeys          ApiKey[]
+  mcpTokens        McpToken[]
+
+  @@index([email])
+}
+
+model Team {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members     TeamMember[]
+  invitations Invitation[]
+}
+
+model TeamMember {
+  id        String   @id @default(uuid()) @db.Uuid
+  teamId    String   @db.Uuid
+  userId    String   @db.Uuid
+  role      UserRole @default(MEMBER)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+}
+
+model Invitation {
+  id          String    @id @default(uuid()) @db.Uuid
+  teamId      String    @db.Uuid
+  email       String
+  role        UserRole  @default(MEMBER)
+  tokenHash   String    @unique
+  invitedById String    @db.Uuid
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  team      Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  invitedBy User @relation("InvitedBy", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([email])
+  @@index([teamId])
+}
+
+model ApplicationSession {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  ipAddress String?
+  userAgent String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model OAuthConnection {
+  id                    String    @id @default(uuid()) @db.Uuid
+  userId                String    @db.Uuid
+  provider              String    @default("openai_siwc")
+  subject               String
+  encryptedAccessToken  String
+  encryptedRefreshToken String?
+  encryptedIdToken      String?
+  scopes                String
+  tokenExpiresAt        DateTime?
+  lastRefreshedAt       DateTime?
+  revokedAt             DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codexAccount CodexAccount?
+
+  @@unique([userId, provider, subject])
+  @@index([userId])
+}
+
+model CodexAccount {
+  id                String           @id @default(uuid()) @db.Uuid
+  ownerId           String           @db.Uuid
+  oauthConnectionId String?          @unique @db.Uuid
+  label             String
+  displayName       String
+  maskedEmail       String
+  subscriptionPlan  SubscriptionPlan @default(UNKNOWN)
+  status            AccountStatus    @default(UNKNOWN)
+  lastAuthAt        DateTime?
+  lastSuccessAt     DateTime?
+  rateLimitResetAt  DateTime?
+  lastErrorCode     String?
+  lastErrorMessage  String?
+  disabled          Boolean          @default(false)
+  cooldownUntil     DateTime?
+  quotaCheckedAt    DateTime?
+  quotaSnapshot     Json?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  owner           User             @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  oauthConnection OAuthConnection? @relation(fields: [oauthConnectionId], references: [id], onDelete: SetNull)
+  threads         CodexThread[]
+  models          Model[]
+  usageSnapshots  UsageSnapshot[]
+  rateLimitEvents RateLimitEvent[]
+  requestLogs     RequestLog[]
+  jobs            Job[]
+  apiKeys         ApiKey[]
+  apiKeyGrants    ApiKeyAccount[]
+  nativeProvider NativeProvider?
+  nativeSessions NativeSession[]
+
+  @@index([ownerId])
+  @@index([status])
+}
+
+model ApiKey {
+  id         String    @id @default(uuid()) @db.Uuid
+  ownerId    String    @db.Uuid
+  accountId  String    @db.Uuid
+  name       String
+  prefix     String
+  keyHash    String    @unique
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  routingMode String  @default("manual")
+
+  owner   User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  allowedAccounts ApiKeyAccount[]
+  pendingSecret ApiKeySecret?
+  nativeSessions NativeSession[]
+
+  @@index([ownerId])
+}
+
+model ApiKeyAccount {
+  apiKeyId  String @db.Uuid
+  accountId String @db.Uuid
+
+  apiKey  ApiKey       @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@id([apiKeyId, accountId])
+  @@index([accountId])
+}
+
+model ApiKeySecret {
+  apiKeyId       String   @id @db.Uuid
+  encryptedValue String
+  expiresAt      DateTime
+  apiKey         ApiKey   @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+}
+
+model McpToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  ownerId    String    @db.Uuid
+  name       String
+  prefix     String
+  tokenHash  String    @unique
+  scopes     String[]
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  owner      User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  @@index([ownerId])
+}
+
+model CodexThread {
+  id              String   @id @default(uuid()) @db.Uuid
+  ownerId         String   @db.Uuid
+  accountId       String   @db.Uuid
+  externalId      String?
+  title           String
+  workspacePath   String
+  defaultModelId  String?
+  isArchived      Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  owner   User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  turns   CodexTurn[]
+
+  @@index([ownerId])
+  @@index([accountId])
+}
+
+model CodexTurn {
+  id           String     @id @default(uuid()) @db.Uuid
+  threadId     String     @db.Uuid
+  externalId   String?
+  modelId      String
+  prompt       String
+  responseText String     @default("")
+  status       TurnStatus @default(PENDING)
+  errorCode    String?
+  errorMessage String?
+  latencyMs    Int?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  thread CodexThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  @@index([threadId])
+  @@index([status])
+}
+
+model Model {
+  id           String   @id @default(uuid()) @db.Uuid
+  accountId    String   @db.Uuid
+  modelId      String
+  displayName  String
+  isHidden     Boolean  @default(false)
+  capabilities Json     @default("{}")
+  discoveredAt DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, modelId])
+  @@index([modelId])
+}
+
+model RequestLog {
+  id           String   @id @default(uuid()) @db.Uuid
+  requestId    String   @unique
+  userId       String   @db.Uuid
+  accountId    String?  @db.Uuid
+  method       String
+  path         String
+  modelId      String?
+  statusCode   Int
+  durationMs   Int
+  errorCode    String?
+  errorMessage String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account CodexAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([accountId, createdAt])
+}
+
+model UsageSnapshot {
+  id                 String   @id @default(uuid()) @db.Uuid
+  accountId          String   @db.Uuid
+  periodLabel        String
+  requestsCount      Int      @default(0)
+  inputTokens        Int?
+  outputTokens       Int?
+  quotaPercentUsed   Float?
+  providerStatusNote String?
+  capturedAt         DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, capturedAt])
+}
+
+model RateLimitEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  accountId   String    @db.Uuid
+  reason      String
+  resetAt     DateTime?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+}
+
+model Job {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  accountId      String    @db.Uuid
+  threadId       String?   @db.Uuid
+  turnId         String?   @db.Uuid
+  queueName      String
+  bullJobId      String?
+  idempotencyKey String?   @unique
+  status         JobStatus @default(QUEUED)
+  attempts       Int       @default(0)
+  lastError      String?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user    User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([accountId, status])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @db.Uuid
+  action     String
+  targetType String
+  targetId   String?
+  ipAddress  String?
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([action])
+}
+
+model Notification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  type      String
+  title     String
+  message   String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+model SystemSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+}
+
+model NativeProvider {
+  id String @id @default(uuid()) @db.Uuid
+  accountId String @unique @db.Uuid
+  name String
+  baseUrl String
+  encryptedApiKey String
+  modelCatalogPath String?
+  disabled Boolean @default(false)
+  health Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+// No conversation payload, response text or raw external identifier is retained.
+model NativeSession {
+  id String @id @default(uuid()) @db.Uuid
+  keyId String @db.Uuid
+  accountId String @db.Uuid
+  bindingHash String
+  kind String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  key ApiKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
+  account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  @@unique([keyId, bindingHash])
+  @@index([expiresAt])
+}

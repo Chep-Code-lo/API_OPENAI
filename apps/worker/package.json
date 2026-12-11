@@ -1,0 +1,22 @@
+{
+  "name": "@nexus/worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@nexus/codex-adapter": "workspace:*",
+    "@nexus/config": "workspace:*",
+    "@nexus/database": "workspace:*",
+    "@nexus/security": "workspace:*",
+    "@nexus/shared": "workspace:*",
+    "bullmq": "^5.53.0",
+    "ioredis": "^5.6.1"
+  }
+}
