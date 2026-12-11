@@ -26,7 +26,7 @@ export default function SessionsPage() {
   const [offset,setOffset]=useState(0);
   const [selected,setSelected]=useState('');
   const checkpoints=useQuery({queryKey:['recovery',offset],queryFn:()=>apiFetch<{items:Array<{id:string;session:string;version:number;accountId:string|null;model:string|null;routing:string;transport:string|null;status:string;createdAt:string}>}>('/api/v1/recovery/checkpoints?offset='+offset)});
-  const context=useQuery({queryKey:['recovery-context',selected],enabled:!!selected,queryFn:()=>apiFetch<{notice:string;history:Array<{version:number;fragments:Array<{kind:string;text:string}>;tools:Record<string,string>;retries:number;contentAvailable:boolean}>}>('/api/v1/recovery/checkpoints/'+selected+'/context')});
+  const context=useQuery({queryKey:['recovery-context',selected],enabled:!!selected,queryFn:()=>apiFetch<{notice:string;history:Array<{version:number;fragments:Array<{kind:string;text:string}>;tools:Record<string,string>;retries:number;contentAvailable:boolean;errorCode?:string;diagnostics?:{provider:string;affinity:string;transport:string;history?:string;firstTextDeltaMs?:number;upstreamCode?:string}}>}>('/api/v1/recovery/checkpoints/'+selected+'/context')});
   const threads = data?.threads ?? [];
 
   return (
@@ -49,6 +49,11 @@ export default function SessionsPage() {
           {context.isError && <p>Checkpoint unavailable.</p>}
           {context.data && <div><p>{context.data.notice}</p>{context.data.history.map(v=><div className="mt-3" key={v.version}>
             <small>v{v.version} · {v.retries} recovery attempts</small>
+            {v.diagnostics && <p className="text-xs">Provider {v.diagnostics.provider} · {v.diagnostics.transport.toUpperCase()} · {v.diagnostics.affinity}
+              {v.diagnostics.history && <> · history {v.diagnostics.history}</>}
+              {v.diagnostics.firstTextDeltaMs != null && <> · first text {v.diagnostics.firstTextDeltaMs} ms</>}
+              {v.diagnostics.upstreamCode && <> · {v.diagnostics.upstreamCode}</>}</p>}
+            {v.errorCode && <p className="text-xs">{v.errorCode}</p>}
             {!v.contentAvailable && <p>Metadata only (store=false).</p>}
             {v.fragments.map((f,i)=><p className="whitespace-pre-wrap break-words" key={i}><b>{f.kind}</b> {f.text}</p>)}
             {Object.entries(v.tools).map(([id,state])=><p key={id}>Client tool {id.slice(0,12)} · {state}</p>)}

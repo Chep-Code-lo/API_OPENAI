@@ -10,6 +10,7 @@ type Trace = {
   ownerId: string; keyId: string; routing: string; session: string; request: string;
   model: string | null; visible: boolean; fragments: Fragment[]; tools: Record<string,string>;
   status?: string; transport?: string; retries: number; response?: string; previous?: string; saved?: string;
+  diagnostics?: {provider: string; affinity: string; transport: string; history?: string; firstTextDeltaMs?: number; upstreamCode?: string};
 };
 const traces = new WeakMap<FastifyRequest, Trace>();
 const record = (v: unknown): Obj => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
@@ -67,6 +68,10 @@ export function checkpointEvent(req:FastifyRequest,secret:string,status:string,t
   if(typeof response==='string')t.response=digest(secret,response);
   if(output)collect(t,output,secret);
 }
+export function nativeDiagnostics(req:FastifyRequest, values: Partial<NonNullable<Trace['diagnostics']>>) {
+  const trace=traces.get(req);
+  if (trace) trace.diagnostics={provider:'native',affinity:'unknown',transport:'http',...trace.diagnostics,...values};
+}
 export function recoveryStatus(code:number,message:string) {
   if (/out of credits|insufficient_quota|exhausted its provider quota/i.test(message))return 'quota_exhausted';
   if (/network|connection failed/i.test(message))return 'network_failure';
@@ -99,6 +104,7 @@ export async function saveCheckpoint(req: FastifyRequest, secret:string,statusCo
       const recent:string[]=prev ? JSON.parse(decryptSecret(prev.payload,secret)).recent ?? [] : [];
       const payload=encryptSecret(JSON.stringify({
         errorCode:req.gatewayError?.code?.slice(0,64),
+        diagnostics:t.diagnostics,
         recent:[...new Set([...recent,...signatures])].slice(-64),
         fragments:t.fragments.filter((_,i)=>!recent.includes(signatures[i]!)),
         tools:t.tools,contentAvailable:t.visible,retries:t.retries,response:t.response,previous:t.previous,

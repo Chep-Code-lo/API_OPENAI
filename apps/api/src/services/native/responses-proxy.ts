@@ -1,4 +1,4 @@
-import { checkpointEvent } from '../recovery-checkpoint.js';
+import { checkpointEvent, nativeDiagnostics } from '../recovery-checkpoint.js';
 import { readTokenUsage, recordTokenUsage } from '../token-usage.js';
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -17,16 +17,18 @@ import { NativeSessionManager } from "./session-manager.js";
 import { nativeRequestBodies, nativeRequestAccounts } from "./protocol.js";
 import { providerResetAt } from "./monitoring.js";
 import { RetainedResponses, inspectReplayError } from './retained-responses.js';
+import { ProtocolHistory } from './protocol-history.js';
 import { affinityError, conversationId, itemBindings } from './affinity.js';
 
 export class NativeResponsesProxy {
   readonly sessions = new NativeSessionManager();
   readonly providers = new NativeProviderManager(this.sessions);
   readonly retained = new RetainedResponses();
+  readonly history: ProtocolHistory;
   constructor(
     readonly config: AppConfig,
     readonly queue: RequestQueueService,
-  ) {}
+  ) { this.history = new ProtocolHistory(config.ENCRYPTION_MASTER_KEY); }
 
   async observe(key: NativeCredential, accountId: string, value: unknown) {
     if (!value || typeof value !== "object") return;
@@ -78,12 +80,20 @@ export class NativeResponsesProxy {
         statusCode: 409,
       });
     nativeRequestAccounts.set(request, provider.accountId);
+    nativeDiagnostics(request,{provider:provider.id,affinity:resolved.accountId?'pinned':'new'});
     const base = approvedBaseUrl(provider.baseUrl, this.config);
     const recoverableRoute = request.method === 'POST' && path === 'responses';
-    const retain = recoverableRoute && (this.config.NATIVE_REPLAY_RECOVERY_ORIGINS ?? '').split(',').map(value => value.trim()).includes(base.origin);
+    const retain = recoverableRoute && body.store !== false && (this.config.NATIVE_REPLAY_RECOVERY_ORIGINS ?? '').split(',').map(value => value.trim()).includes(base.origin);
     // A changed upstream credential/URL invalidates retained provenance.
-    const scope = createHash('sha256').update(JSON.stringify([key.id, provider.id, provider.accountId, provider.baseUrl, provider.encryptedApiKey])).digest('hex');
-    let effectiveBody = body;
+    const scope = createHash('sha256').update(JSON.stringify([key.id, provider.id, provider.accountId, provider.baseUrl, provider.encryptedApiKey, request.headers['session-id'], request.headers['thread-id']])).digest('hex');
+    if (retain && typeof body.previous_response_id === 'string' && !this.retained.has(scope, body.previous_response_id)) {
+      try {
+        const snapshot = await this.history.load(key.id, scope, body.previous_response_id);
+        if (snapshot) this.retained.restore(scope, body.previous_response_id, snapshot);
+      } catch { request.log.warn({ transport: 'native' }, 'protocol_history_read_unavailable'); }
+    }
+    const started = performance.now();
+    let firstTextDelta = true;
     if (path === "codex/models") {
       if (!provider.modelCatalogPath)
         throw new GatewayError({
@@ -144,13 +154,13 @@ export class NativeResponsesProxy {
         if (inspected.message && isPersistedReplayRejection(inspected.message)) {
           let recovered = retain ? this.retained.recover(scope, body) : undefined;
           if (recovered && Buffer.byteLength(JSON.stringify(recovered)) > this.config.NATIVE_BODY_LIMIT_BYTES) recovered = undefined;
+          nativeDiagnostics(request,{history:recovered?'complete':'unavailable',upstreamCode:'persisted_replay_rejected'});
           request.log.warn({ transport: 'native', recovery: recovered ? 'full_retained_input' : 'unavailable', attempt: recovered ? 1 : 0 }, 'upstream_replay_rejected');
           await response.body?.cancel();
           if (!recovered || controller.signal.aborted) throw responseReplayUnavailable('native');
           // Explicit HTTP 400 replay rejection: no model output was accepted.
           // Keep the same selected provider/auth/session and never re-run tools here.
           checkpointEvent(request,this.config.ENCRYPTION_MASTER_KEY,'retry','native');
-          effectiveBody = recovered;
           response = await sendUpstream(JSON.stringify(recovered));
           touch();
           inspected = await inspectReplayError(response);
@@ -248,11 +258,12 @@ export class NativeResponsesProxy {
       const json =
         response.ok && response.headers.get("content-type")?.includes("json");
       let pending = "";
+      nativeDiagnostics(request,{transport:sse?'sse':'http'});
       let retainedJson = '';
       let retainedJsonBytes = 0;
       let retainedJsonOverflow = false;
       const decoder = new TextDecoder();
-      const inspect = (value: unknown) => {
+      const inspect = async (value: unknown) => {
         const event = value as Record<string, unknown> | null;
         const observed = (event?.response ?? event) as Record<string,unknown> | null;
         if (observed && ['completed','incomplete','failed'].includes(String(observed.status))) {
@@ -261,7 +272,13 @@ export class NativeResponsesProxy {
         if (retain && value && typeof value === 'object') {
           const object = value as Record<string, unknown>;
           const completed = object.response && typeof object.response === 'object' ? object.response : object;
-          this.retained.remember(scope, effectiveBody, completed as Record<string, unknown>);
+          const terminal = completed as Record<string, unknown>;
+          const snapshot = this.retained.remember(scope, body, terminal);
+          if (snapshot) {
+            const deltaCount = (Array.isArray(body.input) ? body.input.length : 1) + (terminal.output as unknown[]).length;
+            try { await this.history.publish(key.id, scope, String(terminal.id), snapshot, typeof body.previous_response_id === 'string' ? body.previous_response_id : undefined, deltaCount); }
+            catch { request.log.warn({ transport: 'native' }, 'protocol_history_write_unavailable'); }
+          }
         }
         return this.observe(key, provider.accountId, value);
       };
@@ -283,6 +300,16 @@ export class NativeResponsesProxy {
               return;
             }
             for (const event of events) {
+              if (firstTextDelta && event.includes('response.output_text.delta')) {
+                const data=event.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n');
+                try {
+                  const delta=JSON.parse(data);
+                  if(delta.type==='response.output_text.delta' && typeof delta.delta==='string' && delta.delta.length) {
+                    firstTextDelta=false;
+                    nativeDiagnostics(request,{firstTextDeltaMs:Math.round(performance.now()-started)});
+                  }
+                } catch { /* Unknown events pass through unchanged. */ }
+              }
               if (
                 !event.includes("response.created") &&
                 !event.includes("response.completed") &&

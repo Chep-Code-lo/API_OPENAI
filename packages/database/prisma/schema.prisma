@@ -201,6 +201,7 @@ model CodexAccount {
 }
 
 model ApiKey {
+  protocolHistory NativeProtocolHistory[]
   recoveryCheckpoints RecoveryCheckpoint[]
   id         String    @id @default(uuid()) @db.Uuid
   ownerId    String    @db.Uuid
@@ -466,6 +467,15 @@ model NativeSession {
   key ApiKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
   account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
   @@unique([keyId, bindingHash])
+  @@index([expiresAt])
+}
+
+model NativeProtocolHistory {
+  ref       String   @id
+  keyId     String   @db.Uuid
+  key       ApiKey   @relation(fields: [keyId], references: [id], onDelete: Cascade)
+  payload   String
+  expiresAt DateTime
   @@index([expiresAt])
 }
 

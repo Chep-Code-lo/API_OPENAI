@@ -1,6 +1,26 @@
 import { createHash } from 'node:crypto';
 type Item = Record<string, unknown>;
 type Entry = { expires: number; bytes: number; items: Item[]; prefix: string };
+export type ProtocolSnapshot = Pick<Entry, 'items' | 'prefix'>;
+
+function consistentToolHistory(items: Item[], requireResults: boolean) {
+  const calls = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const item of items) {
+    const type = String(item.type);
+    if (!['custom_tool_call', 'function_call', 'custom_tool_call_output', 'function_call_output'].includes(type)) continue;
+    const id = String(item.call_id);
+    if (type.endsWith('_output')) {
+      if (calls.get(id) !== type.slice(0, -7)) return false;
+      calls.delete(id);
+    } else {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      calls.set(id, type);
+    }
+  }
+  return !requireResults || calls.size === 0;
+}
 
 const object = (value: unknown): value is Item => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const inputItems = (input: unknown): Item[] | undefined => typeof input === 'string'
@@ -36,7 +56,7 @@ function clientToolsOnly(tools: unknown): boolean {
     (['function', 'custom'].includes(String(tool.type)) || (tool.type === 'namespace' && clientToolsOnly(tool.tools)))));
 }
 
-/** RAM only, exact API key + account/provider revision scope. No raw state in DB/logs. */
+/** Bounded hot cache. Durable snapshots are authenticated separately. */
 export class RetainedResponses {
   private entries = new Map<string, Entry>();
   private bytes = 0;
@@ -53,12 +73,26 @@ export class RetainedResponses {
     for (const [id, entry] of this.entries) if (entry.expires <= Date.now()) this.drop(id);
   }
   private key(scope: string, id: string) { return JSON.stringify([scope, id]); }
+  has(scope: string, id: string) {
+    this.expire();
+    return this.entries.has(this.key(scope, id));
+  }
+  restore(scope: string, id: string, snapshot: ProtocolSnapshot) {
+    if (!Array.isArray(snapshot.items) || !snapshot.items.every(object) || !replayable(snapshot.items)
+      || !consistentToolHistory(snapshot.items, false) || typeof snapshot.prefix !== 'string') return;
+    this.cache(scope, id, snapshot);
+  }
   private fullInput(scope: string, body: Item): Item[] | undefined {
     this.expire();
     if (body.conversation != null || body.background === true || body.truncation === 'auto' || body.context_management != null || !clientToolsOnly(body.tools)) return;
     const input = inputItems(body.input);
     if (!input || !replayable(input)) return;
-    if (body.previous_response_id == null) return input;
+    if (body.previous_response_id == null) {
+      // Without a verified parent, only a fresh prompt establishes a baseline.
+      if (!input.length || input.some(item => !['user','system','developer'].includes(String(item.role)) ||
+        (item.type != null && item.type !== 'message'))) return;
+      return input;
+    }
     if (typeof body.previous_response_id !== 'string') return;
     const previous = this.entries.get(this.key(scope, body.previous_response_id));
     if (!previous || previous.prefix !== prefix(body)) return;
@@ -67,7 +101,7 @@ export class RetainedResponses {
   recover(scope: string, body: Item): Item | undefined {
     if (typeof body.previous_response_id !== 'string') return;
     const input = this.fullInput(scope, body);
-    if (!input) return;
+    if (!input || !consistentToolHistory(input, true)) return;
     // Keep every retained item/opaque field and all current request options.
     const { previous_response_id: _previous, ...fresh } = body;
     return { ...fresh, input };
@@ -84,15 +118,21 @@ export class RetainedResponses {
     const ciphertext = response.output.some(item => item.type === 'reasoning' && typeof item.encrypted_content === 'string');
     if (!ciphertext && details?.reasoning_tokens !== 0) return;
     const items = [...input, ...response.output];
+    if (!consistentToolHistory(items, false)) return;
+    return this.cache(scope, response.id, { items, prefix: prefix(body) });
+  }
+  private cache(scope: string, responseId: string, snapshot: ProtocolSnapshot) {
+    const items = snapshot.items;
     const serialized = JSON.stringify(items);
     const bytes = Buffer.byteLength(serialized);
     if (bytes > this.maxEntryBytes) return;
-    const id = this.key(scope, response.id);
+    const id = this.key(scope, responseId);
     this.drop(id);
     while (this.entries.size >= 64 || this.bytes + bytes > this.maxBytes) this.drop(this.entries.keys().next().value!);
     // Independent snapshot; subsequent observers/callers cannot mutate the chain.
-    this.entries.set(id, { expires: Date.now() + this.ttl, bytes, items: JSON.parse(serialized), prefix: prefix(body) });
+    this.entries.set(id, { expires: Date.now() + this.ttl, bytes, items: JSON.parse(serialized), prefix: snapshot.prefix });
     this.bytes += bytes;
+    return snapshot;
   }
 }
 

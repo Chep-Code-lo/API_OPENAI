@@ -35,6 +35,7 @@ export function itemBindings(input: unknown, output = false): AffinityBinding[] 
   };
   for (const item of input) {
     if (!item || typeof item !== 'object') continue;
+    add('item', item.id);
     add('reasoning', item.encrypted_content);
     add('reasoning', item.encrypted_function_args);
     if (toolOutputs.has(item.type) || (output && typeof item.type === 'string' && item.type.endsWith('_call'))) add('tool-call', item.call_id);
