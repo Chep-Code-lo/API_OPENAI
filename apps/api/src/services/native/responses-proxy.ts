@@ -1,10 +1,11 @@
 import { readTokenUsage, recordTokenUsage } from '../token-usage.js';
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { createHash } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "@nexus/config";
 import { prisma } from "@nexus/database";
-import { ErrorCode, GatewayError } from "@nexus/shared";
+import { ErrorCode, GatewayError, isPersistedReplayRejection, responseReplayUnavailable } from "@nexus/shared";
 import type { RequestQueueService } from "../queue-service.js";
 import { approvedBaseUrl, upstreamHeaders } from "./authentication-manager.js";
 import {
@@ -14,10 +15,12 @@ import {
 import { NativeSessionManager } from "./session-manager.js";
 import { nativeRequestBodies, nativeRequestAccounts } from "./protocol.js";
 import { providerResetAt } from "./monitoring.js";
+import { RetainedResponses, inspectReplayError } from './retained-responses.js';
 
 export class NativeResponsesProxy {
   readonly sessions = new NativeSessionManager();
   readonly providers = new NativeProviderManager(this.sessions);
+  readonly retained = new RetainedResponses();
   constructor(
     readonly config: AppConfig,
     readonly queue: RequestQueueService,
@@ -85,6 +88,11 @@ export class NativeResponsesProxy {
       });
     nativeRequestAccounts.set(request, provider.accountId);
     const base = approvedBaseUrl(provider.baseUrl, this.config);
+    const recoverableRoute = request.method === 'POST' && path === 'responses';
+    const retain = recoverableRoute && (this.config.NATIVE_REPLAY_RECOVERY_ORIGINS ?? '').split(',').map(value => value.trim()).includes(base.origin);
+    // A changed upstream credential/URL invalidates retained provenance.
+    const scope = createHash('sha256').update(JSON.stringify([key.id, provider.id, provider.accountId, provider.baseUrl, provider.encryptedApiKey])).digest('hex');
+    let effectiveBody = body;
     if (path === "codex/models") {
       if (!provider.modelCatalogPath)
         throw new GatewayError({
@@ -126,21 +134,42 @@ export class NativeResponsesProxy {
     };
     reply.raw.once("close", disconnect);
     try {
-      const response = await fetch(url, {
+      const sendUpstream = (payload: Buffer | string | undefined) => fetch(url, {
         method: request.method,
         headers: upstreamHeaders(
           request.headers,
           provider.encryptedApiKey,
           this.config,
         ),
-        body:
-          request.method === "GET"
-            ? undefined
-            : (nativeRequestBodies.get(request) ??
-              JSON.stringify(request.body)),
+        body: payload,
         signal: controller.signal,
         redirect: "manual",
       });
+      let response = await sendUpstream(request.method === 'GET' ? undefined : (nativeRequestBodies.get(request) ?? JSON.stringify(request.body)));
+      touch();
+      if (recoverableRoute) {
+        let inspected = await inspectReplayError(response);
+        response = inspected.response;
+        if (inspected.message && isPersistedReplayRejection(inspected.message)) {
+          let recovered = retain ? this.retained.recover(scope, body) : undefined;
+          if (recovered && Buffer.byteLength(JSON.stringify(recovered)) > this.config.NATIVE_BODY_LIMIT_BYTES) recovered = undefined;
+          request.log.warn({ transport: 'native', recovery: recovered ? 'full_retained_input' : 'unavailable', attempt: recovered ? 1 : 0 }, 'upstream_replay_rejected');
+          await response.body?.cancel();
+          if (!recovered || controller.signal.aborted) throw responseReplayUnavailable('native');
+          // Explicit HTTP 400 replay rejection: no model output was accepted.
+          // Keep the same selected provider/auth/session and never re-run tools here.
+          effectiveBody = recovered;
+          response = await sendUpstream(JSON.stringify(recovered));
+          touch();
+          inspected = await inspectReplayError(response);
+          response = inspected.response;
+          if (inspected.message && isPersistedReplayRejection(inspected.message)) {
+            await response.body?.cancel();
+            throw responseReplayUnavailable('native');
+          }
+          reply.header('X-Nexus-Replay-Recovery', 'full-retained-input');
+        }
+      }
       touch();
       if (
         response.status >= 300 &&
@@ -227,8 +256,16 @@ export class NativeResponsesProxy {
       const json =
         response.ok && response.headers.get("content-type")?.includes("json");
       let pending = "";
+      let retainedJson = '';
+      let retainedJsonBytes = 0;
+      let retainedJsonOverflow = false;
       const decoder = new TextDecoder();
       const inspect = (value: unknown) => {
+        if (retain && value && typeof value === 'object') {
+          const object = value as Record<string, unknown>;
+          const completed = object.response && typeof object.response === 'object' ? object.response : object;
+          this.retained.remember(scope, effectiveBody, completed as Record<string, unknown>);
+        }
         void this.observe(key, provider.accountId, value).catch(() => {
           controller.abort();
         });
@@ -267,9 +304,23 @@ export class NativeResponsesProxy {
                 /* Unknown events remain byte-for-byte intact. */
               }
             }
-          } else if (json)
-            identifiers.feed(decoder.decode(chunk, { stream: true }));
+          } else if (json) {
+            const decoded = decoder.decode(chunk, { stream: true });
+            if (retain && !retainedJsonOverflow) {
+              retainedJsonBytes += chunk.length;
+              if (retainedJsonBytes > 2 * 1024 * 1024) { retainedJson = ''; retainedJsonOverflow = true; }
+              else retainedJson += decoded;
+            }
+            identifiers.feed(decoded);
+          }
           callback(null, chunk);
+        },
+        flush: callback => {
+          if (retain && json && !retainedJsonOverflow) {
+            retainedJson += decoder.decode();
+            try { inspect(JSON.parse(retainedJson)); } catch { /* Incomplete body cannot be retained. */ }
+          }
+          callback();
         },
       });
       for (const [name, value] of Object.entries(reply.getHeaders()))
@@ -300,7 +351,7 @@ export class NativeResponsesProxy {
           data: {
             health: {
               checkedAt: new Date().toISOString(),
-              phase: "transport_interrupted",
+              phase: error instanceof GatewayError && error.details?.source === 'upstream_replay' ? 'replay_rejected' : 'transport_interrupted',
               aborted: controller.signal.aborted,
             },
           },

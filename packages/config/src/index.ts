@@ -120,6 +120,8 @@ const envSchema = z.object({
     .default(200),
   // Administrator-controlled allowlist, never supplied by an inference/MCP request.
   NATIVE_ALLOWED_ORIGINS: z.string().default("https://api.openai.com"),
+  // Opt in only after verifying full-input replay on the configured upstream.
+  NATIVE_REPLAY_RECOVERY_ORIGINS: z.string().default(""),
   NATIVE_REQUEST_TIMEOUT_MS: z.coerce
     .number()
     .int()

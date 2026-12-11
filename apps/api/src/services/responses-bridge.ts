@@ -214,28 +214,31 @@ export function prepareLegacyConfiguration(
 
 function historyItems(items: Item[], tools: Tool[]): Item[] {
   return items.map((original) => {
-    // This bridge reconstructs history in a new upstream thread. Response item
-    // IDs belong to the caller's response namespace and are not valid there.
-    // Keep call_id (tool pairing), encrypted content and the stored client history.
-    const { id: _callerItemId, ...item } = original;
+    // Ordinary bridge IDs are gateway-local. Opaque items are different: their
+    // original upstream ID can be authenticated by the ciphertext and MUST stay.
+    const { id: _callerItemId, ...withoutId } = original;
+    const item = typeof original.encrypted_content === 'string' ? original : withoutId;
     if (item.type === "function_call" || item.type === "custom_tool_call") {
       const tool = tools.find(
         (t) =>
           t.name === item.name &&
           (!t.namespace || t.namespace === item.namespace),
       );
+      const { input: customInput, ...callFields } = item;
       return {
+        ...(item.type === 'custom_tool_call' ? callFields : item),
         type: "function_call",
         call_id: item.call_id,
         name: tool?.alias ?? item.name,
         arguments:
           item.type === "custom_tool_call"
-            ? JSON.stringify({ input: item.input })
+            ? JSON.stringify({ input: customInput })
             : item.arguments,
       };
     }
     if (item.type === "custom_tool_call_output")
       return {
+        ...item,
         type: "function_call_output",
         call_id: item.call_id,
         output: item.output,
@@ -256,7 +259,7 @@ function historyItems(items: Item[], tools: Tool[]): Item[] {
                 type: part.type === "input_image" ? "input_image" : role === "assistant" ? "output_text" : "input_text",
               }))
             : item.content;
-      return { type: "message", role, content };
+      return { ...item, type: "message", role, content };
     }
     return item;
   });
@@ -337,6 +340,7 @@ export function createResponseRunner(
     let fail: (error: Error) => void = () => {};
     let settled = false;
     let completedResult: InferenceResult | undefined;
+    let unsupportedOpaqueOutput: GatewayError | undefined;
     let rawEvents = 0, rawReasoningCount = 0;
     const done = new Promise<InferenceResult>((resolve, reject) => {
       finish = (result) => {
@@ -422,12 +426,18 @@ export function createResponseRunner(
       if (event.method === 'rawResponseItem/completed') {
         rawEvents++;
         const item = event.params.item as Item | undefined;
+        if (item?.type !== 'reasoning' && typeof item?.encrypted_content === 'string') {
+          cancelled = true;
+          unsupportedOpaqueOutput = new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Upstream returned opaque non-reasoning output that the App Server bridge cannot losslessly translate. Use the original native Responses provider/account; do not repeat tools already executed.' });
+          fail(unsupportedOpaqueOutput);
+          return;
+        }
         if (item?.type === 'reasoning') rawReasoningCount++;
         if (item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content) {
-          const id = typeof item.id === 'string' ? item.id : `rs_${randomUUID().replaceAll('-', '')}`;
+          const id = typeof item.id === 'string' ? item.id : `raw:${rawReasoning.size}`;
           // Only protocol reasoning ciphertext and the public summary leave this
           // bridge; never expose internal raw content, credentials or RPC data.
-          rawReasoning.set(id, { id, type: 'reasoning', encrypted_content: item.encrypted_content, summary: Array.isArray(item.summary) ? item.summary : [] });
+          rawReasoning.set(id, { ...(typeof item.id === 'string' ? { id: item.id } : {}), type: 'reasoning', encrypted_content: item.encrypted_content, summary: Array.isArray(item.summary) ? item.summary : [], ...(item.internal_chat_message_metadata_passthrough != null ? { internal_chat_message_metadata_passthrough: item.internal_chat_message_metadata_passthrough } : {}) });
         }
         if (completedResult) {
           completedResult.reasoning = reasoning();
@@ -582,6 +592,9 @@ export function createResponseRunner(
         detach();
         lease.release();
       } else { detach(); await transport.close(); }
+      // Raw completion can arrive after a dynamic tool settled the result.
+      // Never silently drop opaque fields discovered during the cleanup fence.
+      if (unsupportedOpaqueOutput) throw unsupportedOpaqueOutput;
     }
   };
 }

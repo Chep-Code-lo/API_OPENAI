@@ -21,6 +21,24 @@ export const ErrorCode = {
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
+// Match the explicit pre-generation replay rejection, never generic 400/transport failures.
+export function isPersistedReplayRejection(message: string): boolean {
+  return /persisted response contains[\s\S]*rustponses cannot replay/i.test(message);
+}
+
+export function responseReplayUnavailable(transport: 'native' | 'app-server'): GatewayError {
+  return new GatewayError({
+    code: ErrorCode.INVALID_REQUEST,
+    statusCode: 400,
+    retryable: false,
+    message: `Upstream rejected persisted response replay (Rustponses cannot replay). ${transport === 'app-server'
+      ? 'The App Server bridge already sent retained client history into a fresh thread; repeating it cannot recover missing upstream state.'
+      : 'A complete, authorized and replayable retained chain is unavailable, recovery is disabled, or the single recovery attempt was rejected.'} No reasoning, encrypted content, compaction or tool results were removed. Resume through the original upstream service/account that owns this state, or restore a complete client checkpoint and start a new response chain on that same account. Do not resend only the latest message or repeat executed tools.`,
+    suggestedAction: 'Restore the original upstream session or a complete client checkpoint; use a verified native Responses provider for opaque state.',
+    details: { source: 'upstream_replay', transport, recovery: 'lossless_recovery_unavailable' },
+  });
+}
+
 export interface StructuredErrorPayload {
   code: ErrorCode;
   message: string;

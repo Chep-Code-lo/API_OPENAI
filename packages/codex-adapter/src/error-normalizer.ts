@@ -1,5 +1,5 @@
 import { redactSecrets } from '@nexus/security';
-import { ErrorCode, GatewayError } from '@nexus/shared';
+import { ErrorCode, GatewayError, isPersistedReplayRejection, responseReplayUnavailable } from '@nexus/shared';
 
 export function normalizeCodexError(err: unknown): GatewayError {
   if (err instanceof GatewayError) return err;
@@ -7,6 +7,10 @@ export function normalizeCodexError(err: unknown): GatewayError {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const safeMessage = redactSecrets(rawMessage);
   const lower = safeMessage.toLowerCase();
+
+  // App Server may wrap this in RPC/JSON, or send it as a plain error event.
+  // It is a state-compatibility failure, not a transient unhealthy account.
+  if (isPersistedReplayRejection(rawMessage) || /encrypted content[\s\S]*(could not be verified|item_id did not match)/i.test(rawMessage)) return responseReplayUnavailable('app-server');
 
   // Upstream error events often arrive as JSON inside the RPC error message.
   // Preserve their 4xx classification rather than cooling down healthy accounts.

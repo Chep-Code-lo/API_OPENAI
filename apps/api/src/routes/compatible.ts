@@ -28,7 +28,7 @@ import {
 } from "../services/inference-router.js";
 import { NativeResponsesProxy } from "../services/native/responses-proxy.js";
 import { nativeWebSocket } from "../services/native/websocket-proxy.js";
-import { nativeRequestBodies } from "../services/native/protocol.js";
+import { nativeRequestBodies, nativeRequestAccounts } from "../services/native/protocol.js";
 
 const record = z.record(z.string(), z.unknown());
 const responsesSchema = z
@@ -142,6 +142,7 @@ export function registerCompatibleRoutes(
     { keyId: string; accountId: string; expires: number; items: Item[] }
   >();
   const historyCleanup = setInterval(() => {
+    native.retained.expire();
     for (const [id, entry] of history)
       if (entry.expires < Date.now()) history.delete(id);
   }, 30_000);
@@ -149,6 +150,7 @@ export function registerCompatibleRoutes(
   app.addHook("onClose", async () => {
     clearInterval(historyCleanup);
     history.clear();
+    native.retained.clear();
   });
   app.register(
     async (api) => {
@@ -425,6 +427,7 @@ export function registerCompatibleRoutes(
           typeof body.input === "string"
             ? [{ type: "message", role: "user", content: body.input }]
             : body.input;
+        if (body.conversation != null) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Upstream conversation IDs require a native Responses provider. The App Server bridge cannot restore that server-side conversation; supply a complete client checkpoint on the original account.' });
         if (body.previous_response_id) {
           const previous = history.get(body.previous_response_id);
           if (
@@ -465,6 +468,9 @@ export function registerCompatibleRoutes(
         body.tools = body.tool_choice === "none" ? [] : prepared.tools;
         clientTools(body.tools);
         for (const item of items) {
+          if (item.type === 'reasoning' && (typeof item.encrypted_content !== 'string' || !item.encrypted_content || typeof item.id !== 'string' || !item.id)) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'The App Server bridge requires the original upstream reasoning item ID and encrypted_content when rebuilding a conversation. A summary alone is not a complete checkpoint. Restore the original upstream session/account or a complete client checkpoint; no reasoning state was discarded and no tools were repeated.' });
+          if ((typeof item.encrypted_content === 'string' && item.type !== 'reasoning') || item.encrypted_function_args != null) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Opaque tool/message state requires a native Responses provider. The App Server bridge cannot rename tools or rebuild these items without invalidating their authenticated state.' });
+          if (['compaction', 'context_compaction', 'compaction_summary'].includes(String(item.type))) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Compaction state requires its original native Responses provider/account. The App Server bridge cannot losslessly expand this checkpoint; no compaction or reasoning data was removed.' });
           if ((!item.type && item.role) || item.type === "message") {
             if (
               !["system", "developer", "user", "assistant"].includes(
@@ -698,6 +704,8 @@ export function registerCompatibleRoutes(
         try {
           const routed = await router.run({
             onAccountSelected: async accountId => {
+              nativeRequestAccounts.set(request, accountId);
+              reply.header('X-Nexus-Transport', 'app-server');
               for (const binding of bridgeBindings.filter(binding => binding.kind !== 'bridge-tool-call')) await native.sessions.bind(key.id, accountId, binding.kind, binding.value);
             },
             ownerId: key.ownerId,
@@ -720,7 +728,7 @@ export function registerCompatibleRoutes(
               let entry = reasoningParts.get(event.itemId);
               if (!entry) {
                 entry = {
-                  id: `rs_${randomUUID().replaceAll("-", "")}`,
+                  id: event.itemId,
                   index: output.length,
                   parts: new Map(),
                 };
@@ -784,7 +792,7 @@ export function registerCompatibleRoutes(
                 return part;
               });
             const raw = result.reasoning?.find(item => item.id === upstreamId);
-            output[entry.index] = { id: entry.id, type: "reasoning", summary, ...(typeof raw?.encrypted_content === 'string' ? { encrypted_content: raw.encrypted_content } : {}) };
+            output[entry.index] = { ...raw, id: entry.id, type: "reasoning", summary };
             send("response.output_item.done", {
               output_index: entry.index,
               item: output[entry.index],
@@ -792,7 +800,7 @@ export function registerCompatibleRoutes(
           }
           for (const raw of chat ? [] : (result.reasoning ?? [])) {
             if (reasoningParts.has(String(raw.id)) || typeof raw.encrypted_content !== 'string') continue;
-            const item = { id: `rs_${randomUUID().replaceAll('-', '')}`, type: 'reasoning', summary: Array.isArray(raw.summary) ? raw.summary : [], encrypted_content: raw.encrypted_content };
+            const item = { ...raw, type: 'reasoning', summary: Array.isArray(raw.summary) ? raw.summary : [], encrypted_content: raw.encrypted_content };
             const index = output.length; output.push(item);
             send('response.output_item.added', { output_index: index, item });
             send('response.output_item.done', { output_index: index, item });
@@ -951,8 +959,9 @@ export function registerCompatibleRoutes(
             error instanceof GatewayError || error instanceof ZodError
               ? error
               : normalizeCodexError(error);
+          const converted = apiError(failure);
+          request.gatewayError = { code: String(converted.body.error.code), message: converted.body.error.message.slice(0, 1000) };
           if (body.stream && streamStarted) {
-            const converted = apiError(failure);
             if (chat) send("", converted.body);
             else
               send("response.failed", {
