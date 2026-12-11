@@ -437,8 +437,27 @@ export function registerCompatibleRoutes(
             ? [{ type: "message", role: "user", content: body.input }]
             : body.input;
         if (body.conversation != null) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Upstream conversation IDs require a native Responses provider. The App Server bridge cannot restore that server-side conversation; supply a complete client checkpoint on the original account.' });
+        const bridgeScope = (accountId: string) => createHash('sha256').update(JSON.stringify([
+          'bridge-v1',key.id,accountId,request.headers['session-id'],request.headers['thread-id']
+        ])).digest('hex');
+        const protocolBody = request.body as Item;
         if (body.previous_response_id) {
-          const previous = history.get(body.previous_response_id);
+          let previous = history.get(body.previous_response_id);
+          if ((!previous || previous.expires < Date.now()) && !chat && body.store) {
+            const binding = await native.providers.resolve(key, body, request.headers);
+            if (binding.accountId && binding.kinds.has('bridge-response')) {
+              const scope = bridgeScope(binding.accountId);
+              try {
+                const snapshot = await native.history.load(key.id, scope, body.previous_response_id);
+                if (snapshot) {
+                  native.retained.restore(scope, body.previous_response_id, snapshot);
+                  if (native.retained.recover(scope, protocolBody)) {
+                    previous = {keyId:key.id,accountId:binding.accountId,expires:Date.now()+60_000,items:snapshot.items};
+                  }
+                }
+              } catch { request.log.warn('bridge_protocol_history_read_unavailable'); }
+            }
+          }
           if (
             !previous ||
             previous.keyId !== key.id ||
@@ -886,6 +905,16 @@ export function registerCompatibleRoutes(
             if (history.size >= 64)
               history.delete(history.keys().next().value!);
             await native.sessions.bind(key.id, routed.accountId, 'bridge-response', id);
+            if (!chat) {
+              const scope = bridgeScope(routed.accountId);
+              const snapshot = native.retained.remember(scope, protocolBody, response('completed'));
+              // Bridge has no upstream credential-revision evidence for encrypted items.
+              if (snapshot && snapshot.items.every(item => item.type !== 'reasoning' && item.encrypted_content == null && item.encrypted_function_args == null)) {
+                const deltaCount = (Array.isArray(protocolBody.input) ? protocolBody.input.length : 1) + output.length;
+                try { await native.history.publish(key.id, scope, id, snapshot, body.previous_response_id ?? undefined, deltaCount); }
+                catch { request.log.warn('bridge_protocol_history_write_unavailable'); }
+              }
+            }
             history.set(id, {
               keyId: key.id,
               accountId: key.accountId,
