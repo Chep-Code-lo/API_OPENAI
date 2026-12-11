@@ -127,6 +127,13 @@ Mở **MCP Management** (`/mcp-management`) để cấu hình Codex quản lý t
 trong khi vẫn dùng Gateway làm model provider. API Keys hỗ trợ manual/auto
 routing và failover có giới hạn an toàn. Xem [MCP, routing và giới hạn tương thích](docs/MCP.md).
 
+Quản lý phiên và checkpoint trên VPS qua **Dashboard → Sessions**. Inference chỉ cần
+Base URL, API key và model. Khi phải mở phiên mới, có thể dùng Codex CLI hiện tại
+trong cùng thư mục dự án và cung cấp phần tiến độ đã xem lại trên Dashboard.
+Xem [Server-managed recovery](docs/SERVER_RECOVERY.md) để biết API, thời hạn lưu,
+quyền truy cập và giới hạn phục hồi. [PowerShell handoff](scripts/codex-handoff.ps1)
+là tiện ích tùy chọn cho người muốn dùng ghi chú trong workspace.
+
 - [Nghiên cứu tài liệu chính thức OpenAI](docs/RESEARCH.md)
 - [Kiến trúc hệ thống](docs/ARCHITECTURE.md)
 - [Hướng dẫn cài đặt chi tiết (Tiếng Việt)](docs/INSTALLATION.md)

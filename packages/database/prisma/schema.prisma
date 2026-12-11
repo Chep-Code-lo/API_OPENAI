@@ -52,6 +52,7 @@ enum JobStatus {
 }
 
 model User {
+  recoveryCheckpoints RecoveryCheckpoint[]
   id           String   @id @default(uuid()) @db.Uuid
   email        String   @unique
   name         String
@@ -200,6 +201,7 @@ model CodexAccount {
 }
 
 model ApiKey {
+  recoveryCheckpoints RecoveryCheckpoint[]
   id         String    @id @default(uuid()) @db.Uuid
   ownerId    String    @db.Uuid
   accountId  String    @db.Uuid
@@ -464,5 +466,30 @@ model NativeSession {
   key ApiKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
   account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
   @@unique([keyId, bindingHash])
+  @@index([expiresAt])
+}
+
+model RecoveryCheckpoint {
+  key ApiKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  id        String   @id @default(uuid()) @db.Uuid
+  keyId     String   @db.Uuid
+  ownerId   String   @db.Uuid
+  session   String
+  responseRef String?
+  version   Int
+  request   String
+  accountId String?  @db.Uuid
+  model     String?
+  routing   String
+  transport String?
+  status    String
+  payload   String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  @@unique([keyId, session, request])
+  @@index([keyId,responseRef])
+  @@index([ownerId, createdAt])
+  @@index([keyId, session, version])
   @@index([expiresAt])
 }

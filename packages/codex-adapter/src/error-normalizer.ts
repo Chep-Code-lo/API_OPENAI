@@ -22,6 +22,14 @@ export function normalizeCodexError(err: unknown): GatewayError {
   if (/RPC\s+-(32600|32602):/i.test(rawMessage)) return new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: safeMessage, retryable: false });
   if (/RPC\s+-32601:/i.test(rawMessage)) return new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'The installed App Server does not support this RPC method.', retryable: false });
 
+  if (/\b(?:workspace is out of credits|insufficient[_ ]quota|credits? (?:have been |are )?exhausted|out of credits)\b/i.test(rawMessage)) {
+    return new GatewayError({ code: ErrorCode.RATE_LIMITED, statusCode: 429, retryable: false,
+      message: 'The selected upstream workspace is out of credits. Ask its owner to refill credits. This conversation remains on its original account; no account switch or inference retry was performed.',
+      suggestedAction: 'Refill the original workspace, or start a separate conversation with an authorized eligible account. Existing opaque reasoning cannot be moved between accounts.',
+      details: { source: 'upstream_quota', upstreamCode: 'insufficient_quota' },
+    });
+  }
+
   if (lower.includes('rate limit') || lower.includes('429') || lower.includes('quota')) {
     return new GatewayError({
       code: ErrorCode.RATE_LIMITED,

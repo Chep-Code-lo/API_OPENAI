@@ -3,7 +3,8 @@ import { prisma } from "@nexus/database";
 import { accountEligible } from "../inference-router.js";
 import type { FastifyRequest } from "fastify";
 import { approvedBaseUrl, upstreamHeaders } from "./authentication-manager.js";
-import { hasOpaqueInput, type NativeCredential } from "./provider-manager.js";
+import type { NativeCredential } from "./provider-manager.js";
+import { handoff, hasContinuation, sessionBindings } from './affinity.js';
 import type { NativeResponsesProxy } from "./responses-proxy.js";
 
 export function nativeWebSocket(
@@ -27,6 +28,11 @@ export function nativeWebSocket(
   let pendingInputBytes = 0;
   let pendingOutputBytes = 0;
   let provenanceEstablished = !key.automatic || Boolean(key.pinnedAccountId);
+  let wakeFirstFrame: () => void = () => {};
+  const firstFrame = new Promise<void>(resolve => { wakeFirstFrame = resolve; });
+  const firstFrameTimeout = setTimeout(() => fail('WebSocket did not send a request in time.', 1008), 60_000);
+  firstFrameTimeout.unref();
+  let claimed = false;
   const lifetime = setTimeout(
     () =>
       fail(
@@ -40,6 +46,8 @@ export function nativeWebSocket(
     if (finished) return;
     finished = true;
     clearTimeout(lifetime);
+    clearTimeout(firstFrameTimeout);
+    wakeFirstFrame();
     untrack();
     if (upstream?.readyState === WebSocket.CONNECTING) upstream.terminate();
     else upstream?.close();
@@ -105,7 +113,11 @@ export function nativeWebSocket(
           );
           return;
         }
-        if (!binary) {
+        if (binary) {
+          fail('Responses WebSocket requires JSON text frames.', 1008);
+          return;
+        }
+        {
           let message: Record<string, unknown>;
           try {
             message = JSON.parse(data.toString());
@@ -113,27 +125,23 @@ export function nativeWebSocket(
             fail("Invalid WebSocket JSON.", 1008);
             return;
           }
-          if (typeof message.previous_response_id === "string") {
-            const binding = await proxy.sessions.require(
-              key.id,
-              "response",
-              message.previous_response_id,
-            );
-            if (binding.accountId !== accountId) {
-              fail("WebSocket response belongs to another account.", 1008);
-              return;
-            }
-            provenanceEstablished = true;
+          const original = await proxy.providers.resolve(key, message, request.headers);
+          if ((original.accountId && original.accountId !== accountId) ||
+            [...original.kinds].some(kind => kind.startsWith('bridge-')) ||
+            (typeof message.previous_response_id === 'string' && !original.kinds.has('response'))) {
+            fail(`WebSocket continuation belongs to a different or unknown original session. ${handoff}`, 1008);
+            return;
           }
-          if (
-            !provenanceEstablished &&
-            (hasOpaqueInput(message.input) || message.conversation != null)
-          ) {
+          if (!provenanceEstablished && !original.accountId && hasContinuation(message)) {
             fail(
               "Opaque state requires the original explicit account or verified session.",
               1008,
             );
             return;
+          }
+          if (!claimed) {
+            await proxy.sessions.bindSession(key.id, accountId, sessionBindings(request.headers));
+            claimed = true;
           }
         }
         if (upstream.bufferedAmount > proxy.config.NATIVE_BODY_LIMIT_BYTES) {
@@ -142,7 +150,7 @@ export function nativeWebSocket(
         }
         upstream.send(data, { binary });
       })
-      .catch(() => fail("WebSocket session authorization failed.", 1008))
+      .catch(() => fail(`WebSocket session authorization failed. ${handoff}`, 1008))
       .finally(() => {
         pendingInputBytes -= data.length;
       });
@@ -161,23 +169,32 @@ export function nativeWebSocket(
         return;
       }
       pending.push({ data: buffer, binary });
+      clearTimeout(firstFrameTimeout);
+      wakeFirstFrame();
     } else forward(buffer, binary);
   });
   void (async () => {
-    for (const name of ["session-id", "thread-id"])
-      if (
-        typeof request.headers[name] === "string" &&
-        (await proxy.sessions.lookup(
-          key.id,
-          name,
-          request.headers[name] as string,
-        ))
-      )
-        provenanceEstablished = true;
+    await firstFrame;
+    if (finished) return;
+    const first = pending[0];
+    if (!first || first.binary) { fail('Responses WebSocket requires JSON text frames.', 1008); return; }
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(first.data.toString());
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid request');
+    } catch { fail('Invalid WebSocket JSON.', 1008); return; }
+    const original = await proxy.providers.resolve(key, body, request.headers);
+    if ([...original.kinds].some(kind => kind.startsWith('bridge-'))) {
+      fail(`This conversation started on the App Server Bridge. ${handoff}`, 1008);
+      return;
+    }
+    provenanceEstablished ||= Boolean(original.accountId);
     const provider = await proxy.providers.select(
-      { ...key, automatic: false },
-      {},
+      key,
+      body,
       request.headers,
+      original,
+      false,
     );
     if (!provider) {
       fail("WebSocket requires a native Responses provider.", 1008);
@@ -248,11 +265,7 @@ export function nativeWebSocket(
               parsed = JSON.parse(data.toString());
             } catch {}
             if (parsed) {
-              void proxy
-                .observe(key, provider.accountId, parsed)
-                .catch(() =>
-                  fail("Unable to persist WebSocket session affinity."),
-                );
+              await proxy.observe(key, provider.accountId, parsed);
               if (parsed.type === "response.created")
                 provenanceEstablished = true;
               if (

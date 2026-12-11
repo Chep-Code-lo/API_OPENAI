@@ -6,6 +6,7 @@ import { ErrorCode, GatewayError } from '@nexus/shared';
 import { getAuthorizedCodexContext, markAccountRateLimited } from './account-service.js';
 import { refreshAccountQuota } from './account-health.js';
 import type { InferenceInput, ResponseRunner, InferenceResult, ReasoningEvent } from './responses-bridge.js';
+import { handoff } from './native/affinity.js';
 
 export function isTransientFailure(error: unknown): boolean {
   if (error instanceof GatewayError && error.details?.source === 'gateway_capacity') return false;
@@ -43,6 +44,7 @@ export class InferenceRouter {
       Number(b.id === options.defaultAccountId) - Number(a.id === options.defaultAccountId) || a.id.localeCompare(b.id),
     ).slice(0, 3) : accounts;
     if (!candidates.length) {
+      if (options.pinnedAccountId) throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, statusCode: 503, message: `The original App Server account is unavailable. ${handoff}` });
       const exhausted = accounts.some(account => account.status === 'RATE_LIMITED');
       const resets = accounts.map(account => account.rateLimitResetAt).filter((date): date is Date => date !== null && date.getTime() > Date.now());
       throw new GatewayError({ code: exhausted ? ErrorCode.RATE_LIMITED : ErrorCode.CODEX_UNAVAILABLE, message: 'No eligible account is available. Check quota, cooldowns and connection status.', statusCode: exhausted ? 429 : 503, ...(resets.length ? { details: { resetAt: new Date(Math.min(...resets.map(date => date.getTime()))).toISOString() } } : {}) });
@@ -60,7 +62,7 @@ export class InferenceRouter {
           const exhausted = quota.windows.some(window => window.usedPercent >= 100 && (!window.resetsAt || new Date(window.resetsAt).getTime() > Date.now()));
           if (exhausted) {
             if (automatic) continue; // preflight only: no model request was sent
-            throw new GatewayError({ code: ErrorCode.RATE_LIMITED, message: 'The selected account has exhausted its provider quota.', statusCode: 429 });
+            throw new GatewayError({ code: ErrorCode.RATE_LIMITED, message: 'The selected account has exhausted its provider quota. This conversation stays on its original account; wait for reset or start a separate conversation on an authorized eligible account.', statusCode: 429, retryable: false, details: { upstreamCode: 'usage_limit_reached' } });
           }
         }
         const models = await this.adapter.listModels(auth);
@@ -77,7 +79,10 @@ export class InferenceRouter {
         }, signal, event => { emitted = true; options.onReasoning?.(event, account.id); });
         return { result, accountId: account.id };
       } catch (error) {
-        const failure = error instanceof GatewayError ? error : normalizeCodexError(error);
+        let failure = error instanceof GatewayError ? error : normalizeCodexError(error);
+        if (options.pinnedAccountId && [401, 403, 429, 503].includes(failure.statusCode) && failure.details?.source !== 'gateway_capacity' && !failure.message.includes('Checkpoint Handoff')) {
+          failure = new GatewayError({ code: failure.code, statusCode: failure.statusCode, retryable: failure.retryable, details: failure.details, message: `${failure.message} ${handoff}` });
+        }
         lastFailure = failure;
         if (failure.code === ErrorCode.RATE_LIMITED) {
           const reset = typeof failure.details?.resetAt === 'string' ? new Date(failure.details.resetAt) : undefined;

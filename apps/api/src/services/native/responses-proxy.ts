@@ -1,3 +1,4 @@
+import { checkpointEvent } from '../recovery-checkpoint.js';
 import { readTokenUsage, recordTokenUsage } from '../token-usage.js';
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -16,6 +17,7 @@ import { NativeSessionManager } from "./session-manager.js";
 import { nativeRequestBodies, nativeRequestAccounts } from "./protocol.js";
 import { providerResetAt } from "./monitoring.js";
 import { RetainedResponses, inspectReplayError } from './retained-responses.js';
+import { affinityError, conversationId, itemBindings } from './affinity.js';
 
 export class NativeResponsesProxy {
   readonly sessions = new NativeSessionManager();
@@ -39,6 +41,10 @@ export class NativeResponsesProxy {
         String(object.type).startsWith("response."))
     )
       await this.sessions.bind(key.id, accountId, "response", response.id);
+    const conversation = conversationId(response.conversation);
+    const bindings = itemBindings(Array.isArray(response.output) ? response.output : object.type === 'response.output_item.done' ? [object.item] : [], true);
+    if (conversation) bindings.push({ kind: 'conversation', value: conversation });
+    if (bindings.length) await this.sessions.bindSession(key.id, accountId, bindings);
     const usage = readTokenUsage(response.usage);
     if (typeof response.id === 'string' && usage) recordTokenUsage(this.queue, accountId, response.id, typeof response.model === 'string' ? response.model : undefined, 'native', usage);
 
@@ -54,31 +60,16 @@ export class NativeResponsesProxy {
       request.body && typeof request.body === "object"
         ? (request.body as Record<string, unknown>)
         : {};
+    const stateful = request.method === 'POST' && ['responses', 'responses/compact'].includes(path);
+    const resolved = await this.providers.resolve(key, body, stateful ? request.headers : {});
+    if ([...resolved.kinds].some(kind => kind.startsWith('bridge-'))) return false;
     const defaultNative = await prisma.nativeProvider.findUnique({
-      where: { accountId: key.accountId },
+      where: { accountId: resolved.accountId ?? key.accountId },
       select: { id: true },
     });
-    const previousNative =
-      typeof body.previous_response_id === "string"
-        ? await this.sessions.lookup(
-            key.id,
-            "response",
-            body.previous_response_id,
-          )
-        : null;
-    let hasNativeSession = false;
-    for (const name of ["session-id", "thread-id"])
-      if (
-        typeof request.headers[name] === "string" &&
-        (await this.sessions.lookup(
-          key.id,
-          name,
-          request.headers[name] as string,
-        ))
-      )
-        hasNativeSession = true;
-    if (!defaultNative && !previousNative && !hasNativeSession) return false;
-    const provider = await this.providers.select(key, body, request.headers);
+    if (!defaultNative && !resolved.accountId) return false;
+    if (!defaultNative) throw affinityError('The original native provider is no longer configured.');
+    const provider = await this.providers.select(key, body, stateful ? request.headers : {}, resolved, stateful);
     if (!provider)
       throw new GatewayError({
         code: ErrorCode.INVALID_REQUEST,
@@ -158,6 +149,7 @@ export class NativeResponsesProxy {
           if (!recovered || controller.signal.aborted) throw responseReplayUnavailable('native');
           // Explicit HTTP 400 replay rejection: no model output was accepted.
           // Keep the same selected provider/auth/session and never re-run tools here.
+          checkpointEvent(request,this.config.ENCRYPTION_MASTER_KEY,'retry','native');
           effectiveBody = recovered;
           response = await sendUpstream(JSON.stringify(recovered));
           touch();
@@ -261,20 +253,25 @@ export class NativeResponsesProxy {
       let retainedJsonOverflow = false;
       const decoder = new TextDecoder();
       const inspect = (value: unknown) => {
+        const event = value as Record<string, unknown> | null;
+        const observed = (event?.response ?? event) as Record<string,unknown> | null;
+        if (observed && ['completed','incomplete','failed'].includes(String(observed.status))) {
+          checkpointEvent(request,this.config.ENCRYPTION_MASTER_KEY,String(observed.status),'native',observed.output,observed.id);
+        }
         if (retain && value && typeof value === 'object') {
           const object = value as Record<string, unknown>;
           const completed = object.response && typeof object.response === 'object' ? object.response : object;
           this.retained.remember(scope, effectiveBody, completed as Record<string, unknown>);
         }
-        void this.observe(key, provider.accountId, value).catch(() => {
-          controller.abort();
-        });
+        return this.observe(key, provider.accountId, value);
       };
-      const identifiers = new ResponseIdentifierObserver(inspect);
+      let observations = Promise.resolve();
+      const enqueue = (value: unknown) => { observations = observations.then(() => inspect(value)); };
+      const identifiers = new ResponseIdentifierObserver(enqueue);
       const observer = new Transform({
         transform: (chunk, _encoding, callback) => {
           touch();
-          // Forward the original bytes. Metadata persistence never blocks a streaming chunk.
+          // Preserve original bytes and record continuation IDs before exposing them.
           if (sse) {
             pending += decoder.decode(chunk, { stream: true });
             const events = pending.split(/\r?\n\r?\n/);
@@ -290,7 +287,8 @@ export class NativeResponsesProxy {
                 !event.includes("response.created") &&
                 !event.includes("response.completed") &&
                 !event.includes("response.incomplete") &&
-                !event.includes("response.failed")
+                !event.includes("response.failed") &&
+                !event.includes("response.output_item.done")
               )
                 continue;
               const data = event
@@ -299,28 +297,28 @@ export class NativeResponsesProxy {
                 .map((line) => line.slice(5).trimStart())
                 .join("\n");
               try {
-                inspect(JSON.parse(data));
+                enqueue(JSON.parse(data));
               } catch {
                 /* Unknown events remain byte-for-byte intact. */
               }
             }
           } else if (json) {
             const decoded = decoder.decode(chunk, { stream: true });
-            if (retain && !retainedJsonOverflow) {
+            if (stateful && !retainedJsonOverflow) {
               retainedJsonBytes += chunk.length;
               if (retainedJsonBytes > 2 * 1024 * 1024) { retainedJson = ''; retainedJsonOverflow = true; }
               else retainedJson += decoded;
             }
             identifiers.feed(decoded);
           }
-          callback(null, chunk);
+          observations.then(() => callback(null, chunk), callback);
         },
         flush: callback => {
-          if (retain && json && !retainedJsonOverflow) {
+          if (stateful && json && !retainedJsonOverflow) {
             retainedJson += decoder.decode();
-            try { inspect(JSON.parse(retainedJson)); } catch { /* Incomplete body cannot be retained. */ }
+            try { enqueue(JSON.parse(retainedJson)); } catch { /* Incomplete body cannot be retained. */ }
           }
-          callback();
+          observations.then(() => callback(), callback);
         },
       });
       for (const [name, value] of Object.entries(reply.getHeaders()))

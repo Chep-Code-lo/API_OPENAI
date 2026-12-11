@@ -1,3 +1,4 @@
+import { recoveryRoutes } from './routes/recovery.js';
 import { randomUUID } from "node:crypto";
 import {
   createManagementAuthenticator,
@@ -237,6 +238,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<{
   registerModelRoutes(app);
   registerThreadRoutes(app, { config, codexAdapter, queueService });
   registerObservabilityRoutes(app);
+  recoveryRoutes(app, config.ENCRYPTION_MASTER_KEY);
   registerTeamRoutes(app);
   registerSettingsRoutes(app, config);
   registerApiKeyRoutes(app, config);

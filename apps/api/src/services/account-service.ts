@@ -264,13 +264,13 @@ export async function getAuthorizedCodexContext(
     if (!account.rateLimitResetAt || account.rateLimitResetAt > new Date()) {
       throw new GatewayError({
         code: ErrorCode.RATE_LIMITED,
-        message: "Account is currently rate-limited by the provider.",
+        message: "Account is currently rate-limited by the provider. Continued conversations stay on their original account; wait for reset or start a separate conversation on an authorized eligible account.",
         statusCode: 429,
         retryable: true,
         suggestedAction: account.rateLimitResetAt
           ? `Wait until ${account.rateLimitResetAt.toISOString()} before retrying.`
           : "Refresh provider quota when the limit resets.",
-        details: { resetAt: account.rateLimitResetAt?.toISOString() ?? null },
+        details: { resetAt: account.rateLimitResetAt?.toISOString() ?? null, upstreamCode: 'usage_limit_reached' },
       });
     }
   }

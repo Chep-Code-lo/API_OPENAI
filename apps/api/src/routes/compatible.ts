@@ -1,3 +1,4 @@
+import { beginCheckpoint, checkpointEvent, saveCheckpoint } from '../services/recovery-checkpoint.js';
 import { chatTokenUsage, recordTokenUsage, type TokenUsage } from '../services/token-usage.js';
 import { randomUUID, createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
@@ -29,6 +30,7 @@ import {
 import { NativeResponsesProxy } from "../services/native/responses-proxy.js";
 import { nativeWebSocket } from "../services/native/websocket-proxy.js";
 import { nativeRequestBodies, nativeRequestAccounts } from "../services/native/protocol.js";
+import { affinityError, handoff, hasContinuation, sessionBindings } from '../services/native/affinity.js';
 
 const record = z.record(z.string(), z.unknown());
 const responsesSchema = z
@@ -113,7 +115,7 @@ function apiError(error: unknown) {
         param: null,
         code:
           error instanceof GatewayError
-            ? error.code
+            ? (error.code === ErrorCode.RATE_LIMITED && ['insufficient_quota', 'usage_limit_reached'].includes(String(error.details?.upstreamCode)) ? String(error.details!.upstreamCode) : error.code)
             : status === 400
               ? "invalid_request"
               : "gateway_error",
@@ -178,9 +180,15 @@ export function registerCompatibleRoutes(
           parseJson(request, (body as Buffer).toString("utf8"), done);
         },
       );
-      api.setErrorHandler((error, request, reply) => {
+      api.addHook("onResponse", async (request, reply) => { await saveCheckpoint(request, config.ENCRYPTION_MASTER_KEY, reply.statusCode); });
+      api.setErrorHandler(async (error, request, reply) => {
         const converted = apiError(error);
         request.gatewayError = { code: String(converted.body.error.code ?? 'UPSTREAM_ERROR'), message: String(converted.body.error.message).slice(0, 1000) };
+        const checkpoint = await saveCheckpoint(request, config.ENCRYPTION_MASTER_KEY, converted.status);
+        if (checkpoint) {
+          reply.header('X-Nexus-Checkpoint', checkpoint);
+          converted.body.error.message += ' Recovery checkpoint ' + checkpoint + ' is available in Dashboard > Sessions.';
+        }
         if (error instanceof GatewayError && error.details?.source === 'gateway_capacity') reply.header('Retry-After', '2');
         if (
           error instanceof GatewayError &&
@@ -353,6 +361,7 @@ export function registerCompatibleRoutes(
         chat: boolean,
       ) => {
         const key = credentials.get(request)!;
+        await beginCheckpoint(request, key, config.ENCRYPTION_MASTER_KEY);
         if (!chat && (await native.handle(request, reply, key, "responses")))
           return reply;
         if (
@@ -438,7 +447,7 @@ export function registerCompatibleRoutes(
             throw new GatewayError({
               code: ErrorCode.NOT_FOUND,
               message:
-                "Previous response unavailable. Send the full conversation in input.",
+                `Previous response history is unavailable or expired. Send the complete history with its original affinity or use Checkpoint Handoff. ${handoff}`,
               statusCode: 404,
             });
           if (
@@ -532,48 +541,17 @@ export function registerCompatibleRoutes(
             if (part.detail != null && !['auto', 'low', 'high', 'original'].includes(String(part.detail))) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Unsupported image detail.' });
           }
         }
-        const bridgeBindings: Array<{ kind: string; value: string }> = [];
-        for (const name of ['session-id', 'thread-id']) {
-          const value = request.headers[name];
-          if (typeof value === 'string' && value) {
-            if (value.length > 1000) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Session identifier exceeds the supported limit.' });
-            bridgeBindings.push({ kind: 'bridge-' + name, value });
-          }
+        const routingBody = { ...body, input: items };
+        const original = await native.providers.resolve(key, routingBody, request.headers);
+        if (original.accountId) {
+          key.pinnedAccountId = original.accountId;
+          key.accountId = original.accountId;
         }
-        const callIds = [...new Set(items.filter(item => ['function_call_output', 'custom_tool_call_output'].includes(String(item.type)) && typeof item.call_id === 'string').map(item => String(item.call_id)))];
-        if (callIds.length > 256) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Too many tool results in one request.' });
-        for (const callId of callIds) bridgeBindings.push({ kind: 'bridge-tool-call', value: createHash('sha256').update(callId).digest('hex') });
-        for (const binding of bridgeBindings) {
-          const known = await native.sessions.lookup(key.id, binding.kind, binding.value);
-          if (!known) continue;
-          if (!key.accountIds.includes(known.accountId) || (key.pinnedAccountId && key.pinnedAccountId !== known.accountId) || (!key.automatic && key.accountId !== known.accountId)) throw new GatewayError({ code: ErrorCode.PERMISSION_DENIED, statusCode: 409, message: 'This conversation or tool result belongs to a different original account. Cross-account continuation is disabled.' });
-          key.pinnedAccountId = known.accountId; key.accountId = known.accountId;
+        if (key.automatic && hasContinuation(routingBody) && !original.accountId && !body.previous_response_id) {
+          throw affinityError('The original account for this conversation or tool result could not be verified.');
         }
-        // A ciphertext replay remains on its original authorized identity, even
-        // when the client sends full history instead of previous_response_id.
-        const encrypted = [...new Set(items.filter(item => item.type === 'reasoning' && typeof item.encrypted_content === 'string').map(item => String(item.encrypted_content)))];
-        if (encrypted.length > 256) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Too many reasoning items in one request.' });
-        for (const value of encrypted) {
-          const binding = await native.sessions.lookup(key.id, 'bridge-reasoning', createHash('sha256').update(value).digest('hex'));
-          if (!binding) continue;
-          if (!key.accountIds.includes(binding.accountId) || (key.pinnedAccountId && key.pinnedAccountId !== binding.accountId) || (!key.automatic && key.accountId !== binding.accountId)) throw new GatewayError({ code: ErrorCode.PERMISSION_DENIED, statusCode: 409, message: 'Continue encrypted reasoning with the original authorized account and key.' });
-          key.pinnedAccountId = binding.accountId; key.accountId = binding.accountId;
-        }
-        if (
-          key.automatic &&
-          !key.pinnedAccountId &&
-          items.some(
-            (item) =>
-              item.type === "reasoning" &&
-              typeof item.encrypted_content === "string",
-          )
-        )
-          throw new GatewayError({
-            code: ErrorCode.INVALID_REQUEST,
-            message:
-              "Opaque reasoning requires an explicit X-Nexus-Account-Id or a stored previous_response_id.",
-            statusCode: 400,
-          });
+        const handles = sessionBindings(request.headers);
+        const bridgeBindings = [...handles, ...handles.map(binding => ({ ...binding, kind: 'bridge-' + binding.kind }))];
         queueService.acquireUserSlot(key.ownerId);
         const controller = new AbortController();
         const disconnect = () => {
@@ -706,7 +684,7 @@ export function registerCompatibleRoutes(
             onAccountSelected: async accountId => {
               nativeRequestAccounts.set(request, accountId);
               reply.header('X-Nexus-Transport', 'app-server');
-              for (const binding of bridgeBindings.filter(binding => binding.kind !== 'bridge-tool-call')) await native.sessions.bind(key.id, accountId, binding.kind, binding.value);
+              await native.sessions.bindSession(key.id, accountId, bridgeBindings);
             },
             ownerId: key.ownerId,
             defaultAccountId: key.accountId,
@@ -901,11 +879,13 @@ export function registerCompatibleRoutes(
               }),
             10000,
           );
+          checkpointEvent(request, config.ENCRYPTION_MASTER_KEY, "completed", "app-server", output, id);
           if (body.store) {
             for (const [savedId, entry] of history)
               if (entry.expires < Date.now()) history.delete(savedId);
             if (history.size >= 64)
               history.delete(history.keys().next().value!);
+            await native.sessions.bind(key.id, routed.accountId, 'bridge-response', id);
             history.set(id, {
               keyId: key.id,
               accountId: key.accountId,
@@ -962,6 +942,8 @@ export function registerCompatibleRoutes(
           const converted = apiError(failure);
           request.gatewayError = { code: String(converted.body.error.code), message: converted.body.error.message.slice(0, 1000) };
           if (body.stream && streamStarted) {
+            const checkpoint = await saveCheckpoint(request, config.ENCRYPTION_MASTER_KEY, converted.status);
+            if (checkpoint) converted.body.error.message += " Recovery checkpoint " + checkpoint + " is available in Dashboard > Sessions.";
             if (chat) send("", converted.body);
             else
               send("response.failed", {
