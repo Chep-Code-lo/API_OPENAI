@@ -35,6 +35,7 @@ export interface InferenceResult {
   text: string;
   calls: Item[];
   usage?: TokenUsage;
+  protocol?: { rawEvents: number; rawReasoning: number; encryptedReasoning: number };
   reasoning?: Item[];
 }
 export type ResponseRunner = (
@@ -212,7 +213,11 @@ export function prepareLegacyConfiguration(
 }
 
 function historyItems(items: Item[], tools: Tool[]): Item[] {
-  return items.map((item) => {
+  return items.map((original) => {
+    // This bridge reconstructs history in a new upstream thread. Response item
+    // IDs belong to the caller's response namespace and are not valid there.
+    // Keep call_id (tool pairing), encrypted content and the stored client history.
+    const { id: _callerItemId, ...item } = original;
     if (item.type === "function_call" || item.type === "custom_tool_call") {
       const tool = tools.find(
         (t) =>
@@ -314,7 +319,8 @@ export function createResponseRunner(
     let usage: TokenUsage | undefined;
     const calls: Item[] = [];
     const summaries = new Map<string, Map<number, string>>();
-    const reasoning = (): Item[] =>
+    const rawReasoning = new Map<string, Item>();
+    const summaryReasoning = (): Item[] =>
       [...summaries].map(([id, parts]) => ({
         id,
         type: "reasoning",
@@ -322,14 +328,22 @@ export function createResponseRunner(
           .sort((a, b) => a[0] - b[0])
           .map(([, text]) => ({ type: "summary_text", text })),
       }));
+    const reasoning = (): Item[] => {
+      const result = new Map(summaryReasoning().map(item => [String(item.id), item]));
+      for (const [id, item] of rawReasoning) result.set(id, { ...result.get(id), ...item });
+      return [...result.values()];
+    };
     let finish: (result: InferenceResult) => void = () => {};
     let fail: (error: Error) => void = () => {};
     let settled = false;
+    let completedResult: InferenceResult | undefined;
+    let rawEvents = 0, rawReasoningCount = 0;
     const done = new Promise<InferenceResult>((resolve, reject) => {
       finish = (result) => {
         if (!settled) {
           settled = true;
-          resolve({ ...result, ...(usage ? { usage } : {}) });
+          completedResult = { ...result, ...(usage ? { usage } : {}), protocol: { rawEvents, rawReasoning: rawReasoningCount, encryptedReasoning: rawReasoning.size } };
+          resolve(completedResult);
         }
       };
       fail = (error) => {
@@ -379,7 +393,7 @@ export function createResponseRunner(
         finish({
           text,
           calls,
-          ...(summaries.size ? { reasoning: reasoning() } : {}),
+          ...((summaries.size || rawReasoning.size) ? { reasoning: reasoning() } : {}),
         });
         return {
           success: false,
@@ -397,15 +411,32 @@ export function createResponseRunner(
       throw new Error(`Unsupported server request: ${method}`);
     };
     const onNotification = (event: { method: string; params: Item }) => {
-      if (settled || event.params.threadId !== threadId) return;
-      clearTimeout(idle);
-      idle = setTimeout(onAbort, config.UPSTREAM_IDLE_TIMEOUT_MS);
+      if (event.params.threadId !== threadId) return;
       if (event.method === 'thread/tokenUsage/updated') {
         // This bridge uses one fresh ephemeral thread: total covers all upstream
         // calls in this request, while last would lose earlier tool/retry usage.
         usage = readTokenUsage((event.params.tokenUsage as Item)?.total) ?? usage;
+        if (completedResult && usage) completedResult.usage = usage;
         return;
       }
+      if (event.method === 'rawResponseItem/completed') {
+        rawEvents++;
+        const item = event.params.item as Item | undefined;
+        if (item?.type === 'reasoning') rawReasoningCount++;
+        if (item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content) {
+          const id = typeof item.id === 'string' ? item.id : `rs_${randomUUID().replaceAll('-', '')}`;
+          // Only protocol reasoning ciphertext and the public summary leave this
+          // bridge; never expose internal raw content, credentials or RPC data.
+          rawReasoning.set(id, { id, type: 'reasoning', encrypted_content: item.encrypted_content, summary: Array.isArray(item.summary) ? item.summary : [] });
+        }
+        if (completedResult) {
+          completedResult.reasoning = reasoning();
+          completedResult.protocol = { rawEvents, rawReasoning: rawReasoningCount, encryptedReasoning: rawReasoning.size };
+        }
+        return;
+      }
+      if (settled) return;
+      clearTimeout(idle); idle = setTimeout(onAbort, config.UPSTREAM_IDLE_TIMEOUT_MS);
       if (event.method === "transport/closed") {
         fail(new Error("Codex app-server disconnected."));
         return;
@@ -434,7 +465,7 @@ export function createResponseRunner(
           finish({
             text,
             calls,
-            ...(summaries.size ? { reasoning: reasoning() } : {}),
+            ...((summaries.size || rawReasoning.size) ? { reasoning: reasoning() } : {}),
           });
       } else if (event.method === "error" && event.params.willRetry !== true) {
         fail(
@@ -480,6 +511,7 @@ export function createResponseRunner(
           model: input.model,
           cwd: auth.workspacePath,
           ephemeral: true,
+          experimentalRawEvents: true,
           sandbox: "read-only",
           approvalPolicy: "never",
           baseInstructions:
@@ -542,14 +574,14 @@ export function createResponseRunner(
         await transport
           .request("turn/interrupt", { threadId, turnId }, 5000)
           .catch(() => {});
-      detach();
       if (lease) {
         if (threadId)
           await transport
             .request("thread/unsubscribe", { threadId }, 5000)
             .catch(() => {});
+        detach();
         lease.release();
-      } else await transport.close();
+      } else { detach(); await transport.close(); }
     }
   };
 }

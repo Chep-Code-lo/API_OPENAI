@@ -178,6 +178,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<{
       if (request.method === "GET" && request.url.startsWith("/api/")) return;
       queueService.recordRequest({
         requestId: request.id,
+        errorCode: request.gatewayError?.code,
+        errorMessage: request.gatewayError?.message,
         userId: request.authUser.id,
         ...(nativeRequestAccounts.get(request)
           ? { accountId: nativeRequestAccounts.get(request) }

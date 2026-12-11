@@ -31,6 +31,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
   private sessions = new Map<string, ActiveSession>();
   private starting = new Map<string, Promise<ActiveSession>>();
   private active = new Map<string, number>();
+  private metadataActive = new Map<string, number>();
   private models = new Map<
     string,
     { expires: number; value: CodexModelInfo[] }
@@ -58,7 +59,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
       const now = Date.now();
       for (const [id, session] of this.sessions)
         if (
-          !(this.active.get(id) ?? 0) &&
+          !(this.active.get(id) ?? 0) && !(this.metadataActive.get(id) ?? 0) &&
           now - session.usedAt > this.options.CODEX_PROCESS_IDLE_MS
         ) {
           this.sessions.delete(id);
@@ -85,11 +86,11 @@ export class AppServerCodexAdapter implements CodexAdapter {
       this.options.CODEX_MAX_PROCESSES
     ) {
       const idle = [...this.sessions]
-        .filter(([id]) => !(this.active.get(id) ?? 0))
+        .filter(([id]) => !(this.active.get(id) ?? 0) && !(this.metadataActive.get(id) ?? 0))
         .sort((a, b) => a[1].usedAt - b[1].usedAt)[0];
       if (!idle)
         return Promise.reject(
-          new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, statusCode: 503, message: "Codex process capacity reached. Try again when an active turn completes." }),
+          new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, statusCode: 503, details: { source: "gateway_capacity" }, message: "Codex process capacity reached. Try again when an active turn completes." }),
         );
       this.sessions.delete(idle[0]);
       retired = idle[1];
@@ -161,7 +162,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
   ): Promise<{ transport: StdioJsonRpcTransport; release: () => void }> {
     const count = this.active.get(auth.accountId) ?? 0;
     if (count >= this.options.CODEX_MAX_CONCURRENT_PER_ACCOUNT)
-      throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, statusCode: 503, message: "Codex account concurrency capacity reached." });
+      throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, statusCode: 503, details: { source: "gateway_capacity" }, message: "Codex account concurrency capacity reached." });
     this.active.set(auth.accountId, count + 1);
     const release = () => {
       const current = (this.active.get(auth.accountId) ?? 1) - 1;
@@ -186,6 +187,18 @@ export class AppServerCodexAdapter implements CodexAdapter {
       release();
       throw normalizeCodexError(error);
     }
+  }
+  private async acquireMetadataTransport(auth: CodexAuthContext) {
+    // Read-only account RPCs can share a process with active turns without
+    // consuming a turn slot. Retain a separate hold so eviction cannot close it.
+    this.metadataActive.set(auth.accountId, (this.metadataActive.get(auth.accountId) ?? 0) + 1);
+    const release = () => {
+      const count = (this.metadataActive.get(auth.accountId) ?? 1) - 1;
+      if (count) this.metadataActive.set(auth.accountId, count); else this.metadataActive.delete(auth.accountId);
+      const session = this.sessions.get(auth.accountId); if (session) session.usedAt = Date.now();
+    };
+    try { return { transport: (await this.getOrCreateSession(auth)).transport, release }; }
+    catch (error) { release(); throw normalizeCodexError(error); }
   }
   async initializeSession(
     auth: CodexAuthContext,
@@ -478,7 +491,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
       await session.transport.request("turn/interrupt", params, 5000);
   }
   async readUsage(auth: CodexAuthContext): Promise<CodexUsageInfo> {
-    const lease = await this.acquireTransport(auth);
+    const lease = await this.acquireMetadataTransport(auth);
     try {
       const value = await lease.transport.request<Record<string, unknown>>(
         "account/usage/read",
@@ -509,7 +522,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
     }
   }
   async readRateLimits(auth: CodexAuthContext): Promise<CodexRateLimits> {
-    const lease = await this.acquireTransport(auth);
+    const lease = await this.acquireMetadataTransport(auth);
     try {
       const result = await lease.transport.request<{
         rateLimitResetCredits?: { availableCount: number; credits: Array<{ id: string; resetType: string; status: string; expiresAt: number | null; title: string | null }> | null } | null;

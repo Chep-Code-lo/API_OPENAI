@@ -8,6 +8,7 @@ import { refreshAccountQuota } from './account-health.js';
 import type { InferenceInput, ResponseRunner, InferenceResult, ReasoningEvent } from './responses-bridge.js';
 
 export function isTransientFailure(error: unknown): boolean {
+  if (error instanceof GatewayError && error.details?.source === 'gateway_capacity') return false;
   if (error instanceof GatewayError) return error.code !== ErrorCode.RATE_LIMITED && error.code !== ErrorCode.STREAM_INTERRUPTED && [500, 502, 503, 504].includes(error.statusCode);
   return error instanceof Error && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|socket hang up|timed? ?out|RPC.*(?:500|502|503|504)/i.test(error.message);
 }
@@ -27,6 +28,7 @@ export class InferenceRouter {
   async run(options: {
     ownerId: string; defaultAccountId: string; accountIds: string[]; automatic: boolean; pinnedAccountId?: string;
     input: InferenceInput; signal: AbortSignal;
+    onAccountSelected?: (accountId: string) => Promise<void>;
     onText: (delta: string, accountId: string) => void;
     onReasoning?: (event: ReasoningEvent, accountId: string) => void;
   }): Promise<{ result: InferenceResult; accountId: string }> {
@@ -67,6 +69,7 @@ export class InferenceRouter {
           if (automatic) continue;
           throw lastFailure;
         }
+        await options.onAccountSelected?.(account.id);
         dispatched = true;
         const result = await this.runner(auth, input, delta => {
           emitted = true;

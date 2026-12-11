@@ -5,6 +5,7 @@ import { ErrorCode, GatewayError, type UserRole } from "@nexus/shared";
 declare module "fastify" {
   interface FastifyRequest {
     authUser?: SafeUser;
+    gatewayError?: { code: string; message: string };
   }
   interface FastifyInstance {
     authenticateManagement: (request: FastifyRequest) => Promise<SafeUser>;

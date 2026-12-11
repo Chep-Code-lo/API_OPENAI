@@ -1,5 +1,5 @@
 import { chatTokenUsage, recordTokenUsage, type TokenUsage } from '../services/token-usage.js';
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z, ZodError } from "zod";
 import type { AppConfig } from "@nexus/config";
@@ -178,6 +178,8 @@ export function registerCompatibleRoutes(
       );
       api.setErrorHandler((error, request, reply) => {
         const converted = apiError(error);
+        request.gatewayError = { code: String(converted.body.error.code ?? 'UPSTREAM_ERROR'), message: String(converted.body.error.message).slice(0, 1000) };
+        if (error instanceof GatewayError && error.details?.source === 'gateway_capacity') reply.header('Retry-After', '2');
         if (
           error instanceof GatewayError &&
           typeof error.details?.resetAt === "string"
@@ -524,6 +526,33 @@ export function registerCompatibleRoutes(
             if (part.detail != null && !['auto', 'low', 'high', 'original'].includes(String(part.detail))) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Unsupported image detail.' });
           }
         }
+        const bridgeBindings: Array<{ kind: string; value: string }> = [];
+        for (const name of ['session-id', 'thread-id']) {
+          const value = request.headers[name];
+          if (typeof value === 'string' && value) {
+            if (value.length > 1000) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Session identifier exceeds the supported limit.' });
+            bridgeBindings.push({ kind: 'bridge-' + name, value });
+          }
+        }
+        const callIds = [...new Set(items.filter(item => ['function_call_output', 'custom_tool_call_output'].includes(String(item.type)) && typeof item.call_id === 'string').map(item => String(item.call_id)))];
+        if (callIds.length > 256) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Too many tool results in one request.' });
+        for (const callId of callIds) bridgeBindings.push({ kind: 'bridge-tool-call', value: createHash('sha256').update(callId).digest('hex') });
+        for (const binding of bridgeBindings) {
+          const known = await native.sessions.lookup(key.id, binding.kind, binding.value);
+          if (!known) continue;
+          if (!key.accountIds.includes(known.accountId) || (key.pinnedAccountId && key.pinnedAccountId !== known.accountId) || (!key.automatic && key.accountId !== known.accountId)) throw new GatewayError({ code: ErrorCode.PERMISSION_DENIED, statusCode: 409, message: 'This conversation or tool result belongs to a different original account. Cross-account continuation is disabled.' });
+          key.pinnedAccountId = known.accountId; key.accountId = known.accountId;
+        }
+        // A ciphertext replay remains on its original authorized identity, even
+        // when the client sends full history instead of previous_response_id.
+        const encrypted = [...new Set(items.filter(item => item.type === 'reasoning' && typeof item.encrypted_content === 'string').map(item => String(item.encrypted_content)))];
+        if (encrypted.length > 256) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Too many reasoning items in one request.' });
+        for (const value of encrypted) {
+          const binding = await native.sessions.lookup(key.id, 'bridge-reasoning', createHash('sha256').update(value).digest('hex'));
+          if (!binding) continue;
+          if (!key.accountIds.includes(binding.accountId) || (key.pinnedAccountId && key.pinnedAccountId !== binding.accountId) || (!key.automatic && key.accountId !== binding.accountId)) throw new GatewayError({ code: ErrorCode.PERMISSION_DENIED, statusCode: 409, message: 'Continue encrypted reasoning with the original authorized account and key.' });
+          key.pinnedAccountId = binding.accountId; key.accountId = binding.accountId;
+        }
         if (
           key.automatic &&
           !key.pinnedAccountId &&
@@ -668,6 +697,9 @@ export function registerCompatibleRoutes(
         };
         try {
           const routed = await router.run({
+            onAccountSelected: async accountId => {
+              for (const binding of bridgeBindings.filter(binding => binding.kind !== 'bridge-tool-call')) await native.sessions.bind(key.id, accountId, binding.kind, binding.value);
+            },
             ownerId: key.ownerId,
             defaultAccountId: key.accountId,
             accountIds: key.accountIds,
@@ -719,6 +751,9 @@ export function registerCompatibleRoutes(
             },
           });
           const result = routed.result;
+          request.log.info({ requestId: request.id, accountId: routed.accountId, ...(result.protocol ?? {}) }, 'bridge_protocol_summary');
+          for (const call of result.calls) if (typeof call.call_id === 'string') await native.sessions.bind(key.id, routed.accountId, 'bridge-tool-call', createHash('sha256').update(call.call_id).digest('hex'));
+
           usage = result.usage;
           recordTokenUsage(queueService, routed.accountId, id, body.model, 'app-server', usage);
           beginStream(routed.accountId);
@@ -729,7 +764,7 @@ export function registerCompatibleRoutes(
               statusCode: 408,
             });
           if (!text && result.text) writeText(result.text, routed.accountId);
-          for (const entry of reasoningParts.values()) {
+          for (const [upstreamId, entry] of reasoningParts) {
             const summary = [...entry.parts]
               .sort((a, b) => a[0] - b[0])
               .map(([summaryIndex, summaryText]) => {
@@ -748,11 +783,22 @@ export function registerCompatibleRoutes(
                 });
                 return part;
               });
-            output[entry.index] = { id: entry.id, type: "reasoning", summary };
+            const raw = result.reasoning?.find(item => item.id === upstreamId);
+            output[entry.index] = { id: entry.id, type: "reasoning", summary, ...(typeof raw?.encrypted_content === 'string' ? { encrypted_content: raw.encrypted_content } : {}) };
             send("response.output_item.done", {
               output_index: entry.index,
               item: output[entry.index],
             });
+          }
+          for (const raw of chat ? [] : (result.reasoning ?? [])) {
+            if (reasoningParts.has(String(raw.id)) || typeof raw.encrypted_content !== 'string') continue;
+            const item = { id: `rs_${randomUUID().replaceAll('-', '')}`, type: 'reasoning', summary: Array.isArray(raw.summary) ? raw.summary : [], encrypted_content: raw.encrypted_content };
+            const index = output.length; output.push(item);
+            send('response.output_item.added', { output_index: index, item });
+            send('response.output_item.done', { output_index: index, item });
+          }
+          for (const item of output) if (item.type === 'reasoning' && typeof item.encrypted_content === 'string') {
+            await native.sessions.bind(key.id, routed.accountId, 'bridge-reasoning', createHash('sha256').update(item.encrypted_content).digest('hex'));
           }
           if (text) {
             const part = { type: "output_text", text, annotations: [] };

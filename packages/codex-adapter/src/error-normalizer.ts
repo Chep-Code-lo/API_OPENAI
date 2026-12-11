@@ -8,6 +8,16 @@ export function normalizeCodexError(err: unknown): GatewayError {
   const safeMessage = redactSecrets(rawMessage);
   const lower = safeMessage.toLowerCase();
 
+  // Upstream error events often arrive as JSON inside the RPC error message.
+  // Preserve their 4xx classification rather than cooling down healthy accounts.
+  let upstream: { status?: number; error?: { message?: string; code?: string; type?: string } } | undefined;
+  try { upstream = JSON.parse(rawMessage); } catch {}
+  if (upstream && typeof upstream.status === 'number' && [400, 403, 404, 409, 413, 415, 422].includes(upstream.status)) {
+    return new GatewayError({ code: upstream.status === 403 ? ErrorCode.PERMISSION_DENIED : ErrorCode.INVALID_REQUEST, statusCode: upstream.status, message: redactSecrets(upstream.error?.message ?? 'Upstream rejected the request.'), retryable: false, details: { source: 'upstream_request', ...(upstream.error?.code ? { upstreamCode: upstream.error.code } : {}) } });
+  }
+  if (/RPC\s+-(32600|32602):/i.test(rawMessage)) return new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: safeMessage, retryable: false });
+  if (/RPC\s+-32601:/i.test(rawMessage)) return new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'The installed App Server does not support this RPC method.', retryable: false });
+
   if (lower.includes('rate limit') || lower.includes('429') || lower.includes('quota')) {
     return new GatewayError({
       code: ErrorCode.RATE_LIMITED,
