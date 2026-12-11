@@ -333,6 +333,7 @@ model RequestLog {
 
   @@index([userId, createdAt])
   @@index([accountId, createdAt])
+  @@index([createdAt])
 }
 
 model UsageSnapshot {

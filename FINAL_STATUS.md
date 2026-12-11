@@ -2,6 +2,26 @@
 
 Ngày hoàn tất: 2026-12-11, Asia/Bangkok.
 
+### Follow-up: codex-api client configuration
+
+Đã sửa profile riêng `C:/Users/Admin/.codex-api/config.toml`: env_key hiện là
+NEXUS_API_KEY, không chứa key thật. Key hợp lệ được đặt trong biến môi trường
+User và hàm codex-api nạp biến này khi cần, rồi khôi phục environment của shell
+sau khi kết thúc. File thực tế trước đó còn thiếu tiền tố nexus- trong key.
+Config và PowerShell profile cũ được sao lưu trong thư mục backup-nexus bên
+trong .codex-api; không thay profile .codex mặc định.
+
+Kiểm thử client thật còn phát hiện Gateway bridge nhầm developer additional_tools
+với text message. Đã map declaration sang dynamic client tools, giữ declaration
+trong stored history để continuation hoạt động và tôn trọng tool_choice=none.
+Native Responses passthrough tiếp tục giữ nguyên input. Không tắt sandbox hoặc
+approval policy để sửa lỗi này.
+
+94/94 regression tests đạt (13 files); API build đạt. Chính lệnh codex-api,
+profile thật và model đang chọn gpt-5.6-luna đã hoàn tất turn, trả chính xác
+NEXUS_CLIENT_OK qua Gateway. Source/database backup cho đợt sửa bridge:
+`backups/pre-codex-api-2026-12-11T08-42-02-224Z/`.
+
 **Đã triển khai Hybrid Gateway vào bản local tại E:/API_OPENAI.** Phát triển và
 regression chạy trong staging độc lập trước khi cập nhật. Không thay .env, auth
 homes, key hiện hữu hoặc cấu hình Codex cá nhân. Ba migration native bổ sung đã

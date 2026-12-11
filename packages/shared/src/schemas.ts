@@ -1,21 +1,9 @@
-import { z } from 'zod';
-
-export const registerAdminSchema = z.object({
-  email: z.string().email(),
-  name: z.string().min(2).max(100),
-  password: z.string().min(12).max(128),
-  teamName: z.string().min(2).max(100).optional().default('Default Workspace'),
-});
-
-export const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
-});
+import { z } from "zod";
 
 export const connectAccountSchema = z.object({
   label: z.string().trim().min(1).max(100),
-  mode: z.enum(['siwc', 'dev_mock', 'codex']).optional().default('siwc'),
-  loginType: z.enum(['browser', 'device']).optional().default('browser'),
+  mode: z.enum(["siwc", "dev_mock", "codex"]).optional().default("siwc"),
+  loginType: z.enum(["browser", "device"]).optional().default("browser"),
 });
 
 export const updateAccountSchema = z.object({
@@ -38,7 +26,7 @@ export const createTurnSchema = z.object({
 
 export const createInvitationSchema = z.object({
   email: z.string().email(),
-  role: z.enum(['ADMIN', 'MEMBER', 'VIEWER']).default('MEMBER'),
+  role: z.enum(["ADMIN", "MEMBER", "VIEWER"]).default("MEMBER"),
 });
 
 export const updateSettingsSchema = z.object({

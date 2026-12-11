@@ -7,11 +7,11 @@
 ## Tính năng chính
 
 - **Xác thực 2 lớp độc lập**:
-  - **Application Auth**: Đăng ký Admin khởi tạo, đăng nhập phiên HttpOnly cookie, RBAC (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`), lời mời nhóm và thu hồi phiên.
+  - **Dashboard / Management**: Cloudflare Access xác minh JWT và ánh xạ vào Owner hiện có; local development chỉ qua localhost. Không còn đăng nhập/đăng ký bằng mật khẩu Gateway. RBAC và dữ liệu sở hữu được giữ nguyên.
   - **Sign in with ChatGPT (SIWC)**: Luồng OAuth 2.0 Authorization Code + PKCE (`S256`), xác thực OIDC `id_token` qua JWKS, gia hạn token tự động và mã hóa AES-256-GCM khi lưu trữ.
 - **Tích hợp chính thức Codex App Server**: Giao tiếp JSON-RPC 2.0 qua `stdio` (`codex app-server --listen stdio://`), hỗ trợ liệt kê model động (`model/list`), quản lý thread (`thread/start`, `thread/resume`), thực thi turn (`turn/start`), hủy turn (`turn/interrupt`) và streaming SSE thời gian thực.
 - **Cô lập tài khoản & Tôn trọng giới hạn gói cước**: Mỗi người dùng chỉ sử dụng tài khoản ChatGPT do chính mình ủy quyền; hệ thống không gộp credential cá nhân hoặc xoay vòng danh tính để né rate limit.
-- **Hàng đợi & Phục hồi**: BullMQ + Redis, giới hạn đồng thời theo người dùng, circuit breaker, tự động tạm dừng job khi gặp `RATE_LIMITED` và thông báo chủ tài khoản.
+- **Thực thi có giới hạn**: Inference chạy trực tiếp, giới hạn đồng thời theo người dùng/tài khoản; tái sử dụng App Server với idle timeout. Không tự chạy lại turn bị gián đoạn. Redis là tùy chọn; worker chỉ dọn dữ liệu theo lô.
 - **Dashboard & Playground hiện đại**: Next.js App Router, Tailwind CSS, TanStack Query, Recharts, hỗ trợ Dark/Light theme, SSE streaming và copy mã nguồn.
 
 ---
@@ -21,7 +21,7 @@
 - **Node.js**: >= 22 LTS
 - **pnpm**: >= 9 (khuyến nghị pnpm 10/12)
 - **PostgreSQL**: >= 16
-- **Redis**: >= 7
+- **Redis**: >= 7 nếu bật profile tùy chọn
 - **VPS Production**: Ubuntu 22.04 LTS (x86_64), Docker Engine, Docker Compose plugin, tên miền trỏ về VPS.
 
 ---
@@ -54,8 +54,58 @@
    - API Server: `http://localhost:4000`
    - OpenAPI Docs: `http://localhost:4000/docs`
 
-5. **Khởi tạo tài khoản Owner đầu tiên:**
-   Truy cập `http://localhost:3000/setup` để tạo tài khoản quản trị viên đầu tiên.
+5. **Owner:** Dùng Owner hiện có. Chỉ với database mới hoàn toàn, chạy lệnh quản trị local sau khi đặt `OWNER_EMAIL` trong `.env`:
+   ```bash
+   pnpm --filter @nexus/database build
+   node --env-file=.env packages/database/dist/provision-owner.js
+   ```
+   Đây là thao tác CLI rõ ràng, không phải luồng đăng ký qua HTTP. Không đặt lại mật khẩu hay đổi Owner trên database hiện có.
+
+---
+
+## Production: Cloudflare Access + Tunnel
+
+Dùng riêng `docker-compose.prod.yml`, không merge file Compose development. Stack production không publish cổng host, kể cả Nginx, PostgreSQL, Redis, Dashboard và API; Cloudflare Tunnel tạo kết nối đi ra. Không cấu hình port forwarding hoặc origin public bên ngoài stack này.
+
+Điền `.env` theo `.env.example`:
+
+- Giữ nguyên `ENCRYPTION_MASTER_KEY`, credential, volume và database cũ khi nâng cấp. `DATABASE_URL` dùng host `postgres:5432` trong Compose; mật khẩu trong URL phải được URL-encode. Có thể đặt `connection_limit` và `pool_timeout`; mặc định mỗi process dùng 5 connection và chờ pool tối đa 10 giây.
+- `APP_URL=https://dashboard.example.com`, `API_URL=https://api.example.com`, `CORS_ORIGIN=https://dashboard.example.com`, `COOKIE_SECURE=true`.
+- `CF_ACCESS_ISSUER=https://<team>.cloudflareaccess.com`, `CF_ACCESS_AUD=<Application AUD>`, `TUNNEL_TOKEN=<tunnel token>`.
+- `MANAGEMENT_OWNER_ID`: UUID Owner hiện có nếu có nhiều Owner. Nếu email Access khác email Owner, khai báo chính xác `MANAGEMENT_ALLOWED_EMAILS`; không dùng wildcard. Nếu để trống danh sách này, email JWT phải khớp Owner.
+- Production Compose bắt buộc `MANAGEMENT_AUTH_MODE=cloudflare`; thiếu cấu hình hợp lệ sẽ từ chối Dashboard/Management API. Không có mật khẩu hoặc session Gateway dự phòng.
+
+Trong Cloudflare tạo hai public hostname của cùng Tunnel:
+
+| Hostname | Service nội bộ | Bảo vệ |
+| --- | --- | --- |
+| `dashboard.example.com` | `http://nginx:8080` | Cloudflare Access application trên **toàn bộ hostname**, policy chỉ cho Owner |
+| `api.example.com` | `http://nginx:8081` | Không áp Cloudflare Access; chỉ mở `/v1/*` và `/mcp` |
+
+Backend tự xác minh chữ ký JWT qua JWKS, issuer, audience, thời hạn và email Owner; không tin email header chưa ký. Nginx kiểm tra quyền trước khi phục vụ Dashboard. `/v1/*` chỉ nhận Gateway API Key dạng `Authorization: Bearer sk-nexus-...`; `/mcp` chỉ nhận token quản lý riêng `mcp-nexus-...`. Cookie Access không cấp quyền inference hoặc MCP. Frontend production gọi Management API cùng origin Dashboard.
+
+Khởi chạy trên VPS sau khi tự điền cấu hình:
+
+```bash
+# Backup database và volume workspaces trước khi nâng cấp; không dùng down -v.
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml --profile tools run --rm migrations
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+Chỉ trên database mới chưa có Owner:
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm --no-deps api node node_modules/@nexus/database/dist/provision-owner.js
+```
+
+Lệnh provisioning đọc `OWNER_EMAIL`, `OWNER_NAME` và từ chối nếu Owner đã tồn tại. Migration hiện tại chỉ bổ sung index cho dọn log; không xóa dữ liệu. Giữ tên project Compose/volume cũ khi nâng cấp để tránh tạo database rỗng ngoài ý muốn. Rollback: khôi phục source/image trước đó và giữ nguyên database/volume; index mới có thể giữ nguyên.
+
+`CODEX_MAX_PROCESSES`, `CODEX_MAX_CONCURRENT_PER_ACCOUNT`, `CODEX_MAX_CONCURRENT_PER_USER`, idle timeout và memory/CPU limit đều có biến môi trường trong `.env.example`. Không tăng concurrency để né quota. Worker không replay turn; request đang chạy nên được kết thúc trước khi thay phiên bản. Thống kê được ghi nền có giới hạn và có thể mất một phần nếu process crash/overload; kiểm tra quyền/key và cập nhật trạng thái 401/429 vẫn thực hiện đồng bộ.
+
+Đăng nhập ChatGPT vẫn theo OAuth chính thức. Browser login của Codex trên VPS có callback loopback riêng; nếu cần, dùng SSH forwarding từ máy cá nhân tới callback localhost của VPS hoặc device flow được OpenAI hỗ trợ. Không public callback loopback port lên Internet. Native provider dùng API key chính thức của provider và không cần App Server.
+
+Chưa cấu hình Cloudflare thật, chưa triển khai VPS, chưa chạy test/benchmark hay xác minh mức tăng hiệu năng. Các tài liệu kiểm thử cũ bên dưới là lịch sử, không phải kết quả của lần thay đổi này. Tham khảo [xác minh JWT Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) và [Tunnel token](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/).
 
 ---
 

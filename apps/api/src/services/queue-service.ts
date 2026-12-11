@@ -1,128 +1,139 @@
-import { Queue } from 'bullmq';
-import { Redis } from 'ioredis';
-import type { AppConfig } from '@nexus/config';
-import { prisma } from '@nexus/database';
-import { ErrorCode, GatewayError } from '@nexus/shared';
+import { Redis } from "ioredis";
+import type { AppConfig } from "@nexus/config";
+import { prisma, type Prisma } from "@nexus/database";
+import { ErrorCode, GatewayError } from "@nexus/shared";
 
-export const CODEX_TURN_QUEUE = 'codex-turns';
-
-export interface CodexTurnJobPayload {
-  jobId: string;
-  userId: string;
-  accountId: string;
-  threadId: string;
-  turnId: string;
-  prompt: string;
-  modelId: string;
-}
-
+// Immediate admission with a zero-length inference queue: overload fails fast.
+// Only optional, coalesced statistics are deferred; authorization is never cached here.
 export class RequestQueueService {
   private redis: Redis | null = null;
-  private queue: Queue<CodexTurnJobPayload> | null = null;
   private activePerUser = new Map<string, number>();
-
-  constructor(private readonly config: AppConfig) {}
-
+  private controllers = new Set<AbortController>();
+  private writes = new Map<string, () => Promise<unknown>>();
+  private scheduled = new Map<string, number>();
+  private logs: Prisma.RequestLogCreateManyInput[] = [];
+  private flushing?: Promise<void>;
+  private draining = false;
+  private health?: { expires: number; value: boolean };
+  private timer: ReturnType<typeof setInterval>;
+  constructor(private readonly config: AppConfig) {
+    this.timer = setInterval(() => {
+      void this.flush();
+    }, 1000);
+    this.timer.unref();
+  }
   getRedis(): Redis {
     if (!this.redis) {
       this.redis = new Redis(this.config.REDIS_URL, {
-        maxRetriesPerRequest: null,
+        maxRetriesPerRequest: 1,
+        connectTimeout: 2000,
+        commandTimeout: 2000,
         lazyConnect: true,
+        retryStrategy: (times) =>
+          times > 3
+            ? null
+            : Math.min(2000, 200 * 2 ** times + Math.random() * 100),
       });
+      this.redis.on("error", () => {});
     }
     return this.redis;
   }
-
-  getQueue(): Queue<CodexTurnJobPayload> {
-    if (!this.queue) {
-      this.queue = new Queue<CodexTurnJobPayload>(CODEX_TURN_QUEUE, {
-        connection: { url: this.config.REDIS_URL },
-        defaultJobOptions: {
-          attempts: 3,
-          backoff: { type: 'exponential', delay: 2000 },
-          removeOnComplete: 100,
-          removeOnFail: 200,
-        },
-      });
-    }
-    return this.queue;
-  }
-
   async checkRedisHealth(): Promise<boolean> {
+    if (!this.config.REDIS_ENABLED) return true;
+    if (this.health && this.health.expires > Date.now())
+      return this.health.value;
+    let value = false;
     try {
-      const pong = await this.getRedis().ping();
-      return pong === 'PONG';
-    } catch {
-      return false;
-    }
+      value = (await this.getRedis().ping()) === "PONG";
+    } catch {}
+    this.health = { expires: Date.now() + 10000, value };
+    return value;
   }
-
   acquireUserSlot(userId: string): void {
-    const current = this.activePerUser.get(userId) ?? 0;
-    if (current >= this.config.CODEX_MAX_CONCURRENT_PER_USER) {
+    if (this.draining)
+      throw new GatewayError({
+        code: ErrorCode.CODEX_UNAVAILABLE,
+        message: "Gateway is draining for shutdown.",
+        statusCode: 503,
+      });
+    const count = this.activePerUser.get(userId) ?? 0;
+    if (count >= this.config.CODEX_MAX_CONCURRENT_PER_USER)
       throw new GatewayError({
         code: ErrorCode.RATE_LIMITED,
-        message: `Per-user concurrency limit (${this.config.CODEX_MAX_CONCURRENT_PER_USER}) reached.`,
+        message:
+          "Gateway concurrency limit reached. Wait for an active request to finish.",
         statusCode: 429,
         retryable: true,
-        suggestedAction: 'Wait for an active request to complete or cancel an in-flight turn.',
       });
-    }
-    this.activePerUser.set(userId, current + 1);
+    this.activePerUser.set(userId, count + 1);
   }
-
   releaseUserSlot(userId: string): void {
-    const current = this.activePerUser.get(userId) ?? 0;
-    if (current <= 1) this.activePerUser.delete(userId);
-    else this.activePerUser.set(userId, current - 1);
+    const count = (this.activePerUser.get(userId) ?? 1) - 1;
+    if (count > 0) this.activePerUser.set(userId, count);
+    else this.activePerUser.delete(userId);
   }
-
-  async enqueueTurnJob(payload: CodexTurnJobPayload, idempotencyKey?: string): Promise<string> {
-    if (idempotencyKey) {
-      const existing = await prisma.job.findUnique({ where: { idempotencyKey } });
-      if (existing) {
-        throw new GatewayError({
-          code: ErrorCode.DUPLICATE_REQUEST,
-          message: 'A request with this idempotencyKey has already been submitted.',
-          statusCode: 409,
-          retryable: false,
-          details: { existingJobId: existing.id },
-        });
-      }
+  track(controller: AbortController): () => void {
+    this.controllers.add(controller);
+    return () => this.controllers.delete(controller);
+  }
+  beginDrain(): void {
+    this.draining = true;
+  }
+  abortActive(): void {
+    for (const controller of this.controllers) controller.abort();
+  }
+  defer(key: string, write: () => Promise<unknown>, intervalMs = 0): void {
+    const now = Date.now();
+    if (intervalMs && (this.scheduled.get(key) ?? 0) > now) return;
+    if (
+      !this.writes.has(key) &&
+      this.writes.size >= this.config.BACKGROUND_WRITE_LIMIT
+    )
+      return;
+    if (intervalMs) {
+      this.scheduled.delete(key);
+      this.scheduled.set(key, now + intervalMs);
+      if (this.scheduled.size > this.config.BACKGROUND_WRITE_LIMIT)
+        this.scheduled.delete(this.scheduled.keys().next().value!);
     }
-
-    const dbJob = await prisma.job.create({
-      data: {
-        id: payload.jobId,
-        userId: payload.userId,
-        accountId: payload.accountId,
-        threadId: payload.threadId,
-        turnId: payload.turnId,
-        queueName: CODEX_TURN_QUEUE,
-        idempotencyKey: idempotencyKey ?? null,
-        status: 'QUEUED',
-      },
+    this.writes.set(key, write);
+  }
+  recordRequest(log: Prisma.RequestLogCreateManyInput): void {
+    if (this.logs.length < this.config.BACKGROUND_WRITE_LIMIT)
+      this.logs.push(log);
+  }
+  private flush(): Promise<void> {
+    if (this.flushing) return this.flushing;
+    const logs = this.logs.splice(0, 100);
+    const batch = [...this.writes].slice(0, 25);
+    for (const [key] of batch) this.writes.delete(key);
+    const tasks = batch.map(([, operation]) => operation);
+    if (logs.length)
+      tasks.unshift(() =>
+        prisma.requestLog.createMany({ data: logs, skipDuplicates: true }),
+      );
+    this.flushing = (async () => {
+      for (let offset = 0; offset < tasks.length; offset += 4)
+        await Promise.allSettled(
+          tasks
+            .slice(offset, offset + 4)
+            .map((task) => Promise.resolve().then(task)),
+        );
+    })().finally(() => {
+      this.flushing = undefined;
     });
-
-    try {
-      const bullJob = await this.getQueue().add('execute-turn', payload, {
-        jobId: dbJob.id,
-      });
-      await prisma.job.update({
-        where: { id: dbJob.id },
-        data: { bullJobId: bullJob.id ?? dbJob.id },
-      });
-    } catch {
-      // If Redis is temporarily unavailable in dev, keep DB record for recovery
-    }
-
-    return dbJob.id;
+    return this.flushing;
   }
-
   async close(): Promise<void> {
-    await this.queue?.close();
-    if (this.redis) {
-      await this.redis.quit().catch(() => {});
-    }
+    this.beginDrain();
+    this.abortActive();
+    clearInterval(this.timer);
+    await this.flushing;
+    const deadline = Date.now() + 5000;
+    while ((this.logs.length || this.writes.size) && Date.now() < deadline)
+      await this.flush();
+    this.redis?.disconnect();
+    this.writes.clear();
+    this.logs = [];
   }
 }

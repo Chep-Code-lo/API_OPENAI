@@ -1,23 +1,27 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-import { EventEmitter } from 'node:events';
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { createInterface, type Interface } from "node:readline";
+import { EventEmitter } from "node:events";
+import { resolveCodexBinary } from "@nexus/config";
 
+type Handler = (
+  method: string,
+  params: Record<string, unknown>,
+) => Promise<unknown>;
+type Notification = { method: string; params: Record<string, unknown> };
 export interface JsonRpcRequest {
-  jsonrpc: '2.0';
+  jsonrpc: "2.0";
   id: number;
   method: string;
   params?: Record<string, unknown>;
 }
-
 export interface JsonRpcNotification {
-  jsonrpc: '2.0';
+  jsonrpc: "2.0";
   method: string;
   params?: Record<string, unknown>;
 }
-
 export interface JsonRpcResponse {
-  jsonrpc: '2.0';
+  jsonrpc: "2.0";
   id: number;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
@@ -25,206 +29,279 @@ export interface JsonRpcResponse {
 
 export class StdioJsonRpcTransport extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private starting?: Promise<void>;
+  private started = false;
+  private closed = false;
+  private lines?: Interface;
   private nextId = 1;
+  private writes: Promise<void> = Promise.resolve();
   private pending = new Map<
     number,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
-  private serverRequestHandler?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  private serverRequestHandler?: Handler;
+  private threads = new Map<
+    string,
+    { notify: (event: Notification) => void; request?: Handler }
+  >();
 
   constructor(
     private readonly binPath: string,
     private readonly workspacePath: string,
     private readonly accessToken: string,
-    private readonly requestTimeoutMs = 120000,
+    private readonly requestTimeoutMs = 30000,
     private readonly codexHome?: string,
   ) {
     super();
   }
-
-  setServerRequestHandler(
-    handler: (method: string, params: Record<string, unknown>) => Promise<unknown>,
-  ): void {
+  setServerRequestHandler(handler: Handler): void {
     this.serverRequestHandler = handler;
   }
-
-  start(): void {
+  subscribeThread(
+    threadId: string,
+    notify: (event: Notification) => void,
+    request?: Handler,
+  ): () => void {
+    if (this.threads.has(threadId))
+      throw new Error("A turn is already active on this thread.");
+    this.threads.set(threadId, { notify, request });
+    return () => {
+      this.threads.delete(threadId);
+    };
+  }
+  hasActiveThread(threadId: string): boolean {
+    return this.threads.has(threadId);
+  }
+  private rejectPending(error: Error): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    this.pending.clear();
+  }
+  async start(): Promise<void> {
     if (this.proc) return;
-    mkdirSync(this.workspacePath, { recursive: true });
-
-    const sanitizedEnv: Record<string, string | undefined> = { ...process.env };
-    delete sanitizedEnv.ENCRYPTION_MASTER_KEY;
-    delete sanitizedEnv.SESSION_SECRET;
-    delete sanitizedEnv.DATABASE_URL;
-    delete sanitizedEnv.REDIS_URL;
-    // Never inherit the host's own Codex identity or API credentials.
-    delete sanitizedEnv.ACCESS_TOKEN;
-    delete sanitizedEnv.OPENAI_API_KEY;
-    delete sanitizedEnv.CODEX_API_KEY;
-    delete sanitizedEnv.CODEX_ACCESS_TOKEN;
-    delete sanitizedEnv.CHATGPT_AUTH_TOKEN;
-    delete sanitizedEnv.NEXUS_API_KEY;
-    delete sanitizedEnv.NEXUS_MCP_TOKEN;
-    delete sanitizedEnv.POSTGRES_PASSWORD;
-    delete sanitizedEnv.REDIS_PASSWORD;
-    sanitizedEnv.CODEX_HOME = this.codexHome ?? `${this.workspacePath}/.codex`;
-    mkdirSync(sanitizedEnv.CODEX_HOME, { recursive: true, mode: 0o700 });
-
-    this.proc = spawn(this.binPath, ['-c', 'cli_auth_credentials_store="file"', 'app-server', '--listen', 'stdio://'], {
-      cwd: this.workspacePath,
-      env: sanitizedEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    const rl = createInterface({ input: this.proc.stdout });
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
+    if (this.starting) return this.starting;
+    if (this.closed || this.started)
+      throw new Error(
+        "Codex transport is closed; acquire a new account session.",
+      );
+    this.starting = this.open();
+    return this.starting;
+  }
+  private async open(): Promise<void> {
+    this.started = true;
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const name of [
+      "ENCRYPTION_MASTER_KEY",
+      "SESSION_SECRET",
+      "DATABASE_URL",
+      "REDIS_URL",
+      "ACCESS_TOKEN",
+      "OPENAI_API_KEY",
+      "CODEX_API_KEY",
+      "CODEX_ACCESS_TOKEN",
+      "CHATGPT_AUTH_TOKEN",
+      "NEXUS_API_KEY",
+      "NEXUS_MCP_TOKEN",
+      "POSTGRES_PASSWORD",
+      "REDIS_PASSWORD",
+      "TUNNEL_TOKEN",
+      "CF_ACCESS_CLIENT_SECRET",
+    ])
+      delete env[name];
+    env.CODEX_HOME = this.codexHome ?? `${this.workspacePath}/.codex`;
+    await Promise.all([
+      mkdir(this.workspacePath, { recursive: true }),
+      mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 }),
+    ]);
+    if (this.closed)
+      throw new Error("Codex transport closed during initialization.");
+    const child = spawn(
+      resolveCodexBinary(this.binPath, import.meta.url),
+      [
+        "-c",
+        'cli_auth_credentials_store="file"',
+        "app-server",
+        "--listen",
+        "stdio://",
+      ],
+      {
+        cwd: this.workspacePath,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    this.proc = child;
+    this.lines = createInterface({ input: child.stdout });
+    this.lines.on("line", (line) => {
+      let value: Record<string, unknown>;
       try {
-        const msg = JSON.parse(trimmed) as Record<string, unknown>;
-        this.handleMessage(msg);
+        value = JSON.parse(line);
       } catch {
-        // Ignore non-JSON diagnostic lines on stdout
+        return;
       }
+      this.handleMessage(value);
     });
-
-    this.proc.stderr.on('data', (chunk: Buffer) => {
-      this.emit('stderr', chunk.toString('utf8'));
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (this.listenerCount("stderr"))
+        this.emit("stderr", chunk.toString("utf8"));
     });
-
-    this.proc.on('exit', (code, signal) => {
-      const err = new Error(`Codex app-server exited (code=${code}, signal=${signal})`);
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-        this.pending.delete(id);
-      }
+    child.on("exit", (code, signal) => {
+      this.rejectPending(
+        new Error(`Codex app-server exited (code=${code}, signal=${signal})`),
+      );
+      this.lines?.close();
       this.proc = null;
-      this.emit('exit', { code, signal });
+      for (const [threadId, handlers] of this.threads)
+        handlers.notify({ method: "transport/closed", params: { threadId } });
+      this.emit("exit", { code, signal });
+      this.threads.clear();
     });
-
-    this.proc.on('error', (err) => {
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-        this.pending.delete(id);
-      }
+    child.on("error", (error) => {
+      this.rejectPending(error);
       this.proc = null;
-      if (this.listenerCount('error') > 0) this.emit('error', err);
+      if (this.listenerCount("error")) this.emit("error", error);
     });
   }
-
-  private handleMessage(msg: Record<string, unknown>): void {
-    const hasId = typeof msg.id === 'number';
-    const hasMethod = typeof msg.method === 'string';
-
-    if (hasId && !hasMethod) {
-      const pending = this.pending.get(msg.id as number);
-      if (!pending) return;
-      clearTimeout(pending.timer);
-      this.pending.delete(msg.id as number);
-
-      if (msg.error && typeof msg.error === 'object') {
-        const errObj = msg.error as { code?: number; message?: string };
-        pending.reject(new Error(`RPC ${errObj.code ?? -32000}: ${errObj.message ?? 'Unknown RPC error'}`));
+  private handleMessage(message: Record<string, unknown>): void {
+    const id = message.id;
+    if (typeof id === "number" && typeof message.method !== "string") {
+      const entry = this.pending.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      const error = message.error as
+        | { code?: number; message?: string }
+        | undefined;
+      if (error)
+        entry.reject(
+          new Error(
+            `RPC ${error.code ?? -32000}: ${error.message ?? "Unknown RPC error"}`,
+          ),
+        );
+      else entry.resolve(message.result);
+    } else if (typeof message.method === "string") {
+      const params = (message.params as Record<string, unknown>) ?? {};
+      const threadId =
+        typeof params.threadId === "string" ? params.threadId : "";
+      if (typeof id === "number" || typeof id === "string") {
+        const handler =
+          this.threads.get(threadId)?.request ?? this.serverRequestHandler;
+        const result = handler
+          ? Promise.resolve().then(() =>
+              handler(message.method as string, params),
+            )
+          : Promise.reject(new Error("Unhandled server request"));
+        void result
+          .then(
+            (value) => this.writeLine({ jsonrpc: "2.0", id, result: value }),
+            () =>
+              this.writeLine({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: "Server request declined or failed.",
+                },
+              }),
+          )
+          .catch(() => {});
       } else {
-        pending.resolve(msg.result);
+        const notification = { method: message.method, params };
+        try {
+          this.threads.get(threadId)?.notify(notification);
+        } catch {
+          try {
+            this.threads
+              .get(threadId)
+              ?.notify({ method: "transport/closed", params: { threadId } });
+          } catch {}
+        }
+        this.emit("notification", notification);
       }
-      return;
-    }
-
-    if (hasId && hasMethod) {
-      // Server-to-client request
-      const reqId = msg.id as number;
-      const method = msg.method as string;
-      const params = (msg.params as Record<string, unknown>) ?? {};
-      if (this.serverRequestHandler) {
-        this.serverRequestHandler(method, params)
-          .then((result) => {
-            this.writeLine({ jsonrpc: '2.0', id: reqId, result });
-          })
-          .catch((err: unknown) => {
-            const message = err instanceof Error ? err.message : 'Server request failed';
-            this.writeLine({
-              jsonrpc: '2.0',
-              id: reqId,
-              error: { code: -32000, message },
-            });
-          });
-      } else {
-        this.writeLine({
-          jsonrpc: '2.0',
-          id: reqId,
-          error: { code: -32601, message: `Unhandled server request: ${method}` },
-        });
-      }
-      return;
-    }
-
-    if (!hasId && hasMethod) {
-      this.emit('notification', {
-        method: msg.method as string,
-        params: (msg.params as Record<string, unknown>) ?? {},
-      });
     }
   }
-
-  private writeLine(payload: unknown): void {
-    if (!this.proc || !this.proc.stdin.writable) {
-      throw new Error('Codex app-server transport is not connected.');
-    }
-    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  private writeLine(payload: unknown, requestId?: number): Promise<void> {
+    const child = this.proc;
+    const line = `${JSON.stringify(payload)}\n`;
+    const write = this.writes.then(() => {
+      if (requestId !== undefined && !this.pending.has(requestId)) return;
+      if (!child || this.proc !== child || !child.stdin.writable || this.closed)
+        throw new Error("Codex transport is not connected.");
+      return new Promise<void>((resolve, reject) =>
+        child.stdin.write(line, (error) => (error ? reject(error) : resolve())),
+      );
+    });
+    this.writes = write.catch(() => {});
+    return write;
   }
-
-  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    if (!this.proc) this.start();
+  async request<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<T> {
+    await this.start();
+    if (this.pending.size >= 128) throw new Error("Codex RPC queue is full.");
     const id = this.nextId++;
-
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Codex app-server request timed out after ${this.requestTimeoutMs}ms (${method})`));
-      }, this.requestTimeoutMs);
-
+        reject(new Error(`Codex request timed out (${method})`));
+      }, timeoutMs);
+      timer.unref();
       this.pending.set(id, {
-        resolve: (val) => resolve(val as T),
+        resolve: (value) => resolve(value as T),
         reject,
         timer,
       });
-
-      try {
-        this.writeLine({ jsonrpc: '2.0', id, method, params });
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+      void this.writeLine({ jsonrpc: "2.0", id, method, params }, id).catch(
+        (error) => {
+          const entry = this.pending.get(id);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.pending.delete(id);
+            reject(error);
+          }
+        },
+      );
     });
   }
-
   notify(method: string, params?: Record<string, unknown>): void {
-    if (!this.proc) this.start();
-    this.writeLine({ jsonrpc: '2.0', method, params });
+    void this.start()
+      .then(() => this.writeLine({ jsonrpc: "2.0", method, params }))
+      .catch((error) => {
+        if (this.listenerCount("error")) this.emit("error", error);
+      });
   }
-
   async close(): Promise<void> {
-    if (!this.proc) return;
+    if (this.closed) return;
+    this.closed = true;
+    this.rejectPending(new Error("Codex transport closed."));
     const child = this.proc;
-    this.proc = null;
-    child.kill('SIGTERM');
+    if (!child) {
+      await this.starting?.catch(() => {});
+      return;
+    }
     await new Promise<void>((resolve) => {
-      const forceTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
         resolve();
       }, 2000);
-      child.once('exit', () => {
-        clearTimeout(forceTimer);
+      timer.unref();
+      child.once("exit", () => {
+        clearTimeout(timer);
         resolve();
       });
+      child.kill("SIGTERM");
     });
+    this.proc = null;
+    this.lines?.close();
+    this.threads.clear();
   }
 }

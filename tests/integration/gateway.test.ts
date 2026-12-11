@@ -146,6 +146,38 @@ describe.runIf(process.env.RUN_GATEWAY_DB_TESTS === 'true')('Gateway API keys an
     expect(lastInput.input.at(-1)).toMatchObject({ type: 'function_call_output', output: 'README contents' });
   });
 
+  it('accepts developer additional_tools declarations from current Codex clients', async () => {
+    const declaration = { type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec', description: 'Client code tool', format: { type: 'text' } }, { type: 'function', name: 'wait', parameters: { type: 'object', properties: {} } }] };
+    const response = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', input: [{ type: 'additional_tools', role: 'developer', tools: [declaration] }, { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hello' }] }] } });
+    expect(response.statusCode).toBe(200);
+    expect(lastInput.tools).toEqual([declaration]);
+    expect(lastInput.input).toHaveLength(1);
+    expect(lastInput.input[0]!.role).toBe('user');
+  });
+
+  it('retains additional tool declarations for stored response continuation', async () => {
+    const tool = { type: 'function', name: 'lookup', parameters: { type: 'object' } };
+    const created = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', store: true, input: [{ type: 'additional_tools', role: 'developer', tools: [tool] }, { role: 'user', content: 'First turn' }] } });
+    expect(created.statusCode).toBe(200);
+    const continued = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', previous_response_id: created.json().id, input: 'Next turn' } });
+    expect(continued.statusCode).toBe(200);
+    expect(lastInput.tools).toEqual([tool]);
+    expect(lastInput.input.some(item => item.type === 'additional_tools')).toBe(false);
+  });
+
+  it('rejects malformed tool declarations with an accurate error instead of an image-input error', async () => {
+    const response = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', input: [{ type: 'additional_tools', role: 'user', tools: [] }, { role: 'user', content: 'Hello' }] } });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.message).toContain('additional_tools');
+    expect(response.json().error.message).not.toContain('images');
+  });
+
+  it('honors tool_choice none even when tools are declared in input history', async () => {
+    const response = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', tool_choice: 'none', input: [{ type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }] }, { role: 'user', content: 'Hello' }] } });
+    expect(response.statusCode).toBe(200);
+    expect(lastInput.tools).toEqual([]);
+  });
+
   it('streams Codex custom tool inputs such as apply_patch', async () => {
     const response = await app.inject({ method: 'POST', url: '/v1/responses', headers: auth(), payload: { model: 'codex-mini-latest', input: 'CALL_CUSTOM_TOOL', stream: true, tools: [{ type: 'custom', name: 'apply_patch', description: 'Patch files' }] } });
     expect(response.statusCode).toBe(200);

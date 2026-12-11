@@ -49,6 +49,7 @@ export class InferenceRouter {
     for (const account of candidates) {
       if (signal.aborted) throw new GatewayError({ code: ErrorCode.STREAM_INTERRUPTED, message: 'Request cancelled.', statusCode: 408 });
       let emitted = false;
+      let dispatched = false;
       this.active.set(account.id, (this.active.get(account.id) ?? 0) + 1);
       try {
         const auth: CodexAuthContext = await getAuthorizedCodexContext(account.id, options.ownerId, this.config);
@@ -66,6 +67,7 @@ export class InferenceRouter {
           if (automatic) continue;
           throw lastFailure;
         }
+        dispatched = true;
         const result = await this.runner(auth, input, delta => {
           emitted = true;
           options.onText(delta, account.id);
@@ -84,7 +86,8 @@ export class InferenceRouter {
         }
         const transient = isTransientFailure(error) || isTransientFailure(failure);
         if (transient) await prisma.codexAccount.update({ where: { id: account.id }, data: { cooldownUntil: new Date(Date.now() + 30_000), lastErrorCode: failure.code, lastErrorMessage: failure.message } });
-        if (emitted || !automatic || !transient || signal.aborted) throw failure;
+        // An upstream turn can execute before its first output; never replay a dispatched inference.
+        if (dispatched || emitted || !automatic || !transient || signal.aborted) throw failure;
       } finally {
         const count = (this.active.get(account.id) ?? 1) - 1;
         if (count > 0) this.active.set(account.id, count); else this.active.delete(account.id);

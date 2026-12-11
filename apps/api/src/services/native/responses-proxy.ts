@@ -1,110 +1,390 @@
-import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { AppConfig } from '@nexus/config';
-import { prisma } from '@nexus/database';
-import { ErrorCode, GatewayError } from '@nexus/shared';
-import type { RequestQueueService } from '../queue-service.js';
-import { approvedBaseUrl, upstreamHeaders } from './authentication-manager.js';
-import { NativeProviderManager, type NativeCredential } from './provider-manager.js';
-import { NativeSessionManager } from './session-manager.js';
-import { nativeRequestBodies, nativeRequestAccounts } from './protocol.js';
-import { providerResetAt } from './monitoring.js';
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { FastifyReply, FastifyRequest } from "fastify";
+import type { AppConfig } from "@nexus/config";
+import { prisma } from "@nexus/database";
+import { ErrorCode, GatewayError } from "@nexus/shared";
+import type { RequestQueueService } from "../queue-service.js";
+import { approvedBaseUrl, upstreamHeaders } from "./authentication-manager.js";
+import {
+  NativeProviderManager,
+  type NativeCredential,
+} from "./provider-manager.js";
+import { NativeSessionManager } from "./session-manager.js";
+import { nativeRequestBodies, nativeRequestAccounts } from "./protocol.js";
+import { providerResetAt } from "./monitoring.js";
 
 export class NativeResponsesProxy {
   readonly sessions = new NativeSessionManager();
   readonly providers = new NativeProviderManager(this.sessions);
-  constructor(readonly config: AppConfig, readonly queue: RequestQueueService) {}
+  constructor(
+    readonly config: AppConfig,
+    readonly queue: RequestQueueService,
+  ) {}
 
   async observe(key: NativeCredential, accountId: string, value: unknown) {
-    if (!value || typeof value !== 'object') return;
+    if (!value || typeof value !== "object") return;
     const object = value as Record<string, unknown>;
-    const response = object.response && typeof object.response === 'object' ? object.response as Record<string, unknown> : object;
-    if (typeof response.id === 'string' && (response.object === 'response' || String(object.type).startsWith('response.'))) await this.sessions.bind(key.id, accountId, 'response', response.id);
+    const response =
+      object.response && typeof object.response === "object"
+        ? (object.response as Record<string, unknown>)
+        : object;
+    if (
+      typeof response.id === "string" &&
+      (response.object === "response" ||
+        String(object.type).startsWith("response."))
+    )
+      await this.sessions.bind(key.id, accountId, "response", response.id);
   }
 
-  async handle(request: FastifyRequest, reply: FastifyReply, key: NativeCredential, path: string): Promise<boolean> {
-    const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
-    const defaultNative = await prisma.nativeProvider.findUnique({ where: { accountId: key.accountId }, select: { id: true } });
-    const previousNative = typeof body.previous_response_id === 'string' ? await this.sessions.lookup(key.id, 'response', body.previous_response_id) : null;
+  async handle(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    key: NativeCredential,
+    path: string,
+  ): Promise<boolean> {
+    const body =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const defaultNative = await prisma.nativeProvider.findUnique({
+      where: { accountId: key.accountId },
+      select: { id: true },
+    });
+    const previousNative =
+      typeof body.previous_response_id === "string"
+        ? await this.sessions.lookup(
+            key.id,
+            "response",
+            body.previous_response_id,
+          )
+        : null;
     let hasNativeSession = false;
-    for (const name of ['session-id', 'thread-id']) if (typeof request.headers[name] === 'string' && await this.sessions.lookup(key.id, name, request.headers[name] as string)) hasNativeSession = true;
+    for (const name of ["session-id", "thread-id"])
+      if (
+        typeof request.headers[name] === "string" &&
+        (await this.sessions.lookup(
+          key.id,
+          name,
+          request.headers[name] as string,
+        ))
+      )
+        hasNativeSession = true;
     if (!defaultNative && !previousNative && !hasNativeSession) return false;
     const provider = await this.providers.select(key, body, request.headers);
-    if (!provider) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, message: 'Native session cannot be continued on the App Server adapter.', statusCode: 409 });
+    if (!provider)
+      throw new GatewayError({
+        code: ErrorCode.INVALID_REQUEST,
+        message:
+          "Native session cannot be continued on the App Server adapter.",
+        statusCode: 409,
+      });
     nativeRequestAccounts.set(request, provider.accountId);
     const base = approvedBaseUrl(provider.baseUrl, this.config);
-    if (path === 'codex/models') {
-      if (!provider.modelCatalogPath) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, message: 'This provider has no configured Codex-native model catalog. Standard /models is not converted into a fabricated catalog.', statusCode: 501 });
+    if (path === "codex/models") {
+      if (!provider.modelCatalogPath)
+        throw new GatewayError({
+          code: ErrorCode.INVALID_REQUEST,
+          message:
+            "This provider has no configured Codex-native model catalog. Standard /models is not converted into a fabricated catalog.",
+          statusCode: 501,
+        });
       path = provider.modelCatalogPath;
     }
-    const url = new URL(path + (request.url.includes('?') ? '?' + request.url.split('?').slice(1).join('?') : ''), base);
+    const url = new URL(
+      path +
+        (request.url.includes("?")
+          ? "?" + request.url.split("?").slice(1).join("?")
+          : ""),
+      base,
+    );
     this.queue.acquireUserSlot(key.ownerId);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.config.NATIVE_REQUEST_TIMEOUT_MS);
-    const disconnect = () => { if (!reply.raw.writableEnded) controller.abort(); };
-    reply.raw.once('close', disconnect);
+    const untrack = this.queue.track(controller);
+    let idle = setTimeout(
+      () => controller.abort(),
+      this.config.UPSTREAM_FIRST_BYTE_TIMEOUT_MS,
+    );
+    const touch = () => {
+      clearTimeout(idle);
+      idle = setTimeout(
+        () => controller.abort(),
+        this.config.UPSTREAM_IDLE_TIMEOUT_MS,
+      );
+      idle.unref();
+    };
+    const timeout = setTimeout(
+      () => controller.abort(),
+      this.config.NATIVE_REQUEST_TIMEOUT_MS,
+    );
+    const disconnect = () => {
+      if (!reply.raw.writableEnded) controller.abort();
+    };
+    reply.raw.once("close", disconnect);
     try {
       const response = await fetch(url, {
-        method: request.method, headers: upstreamHeaders(request.headers, provider.encryptedApiKey, this.config),
-        body: request.method === 'GET' ? undefined : nativeRequestBodies.get(request) ?? JSON.stringify(request.body),
-        signal: controller.signal, redirect: 'manual',
+        method: request.method,
+        headers: upstreamHeaders(
+          request.headers,
+          provider.encryptedApiKey,
+          this.config,
+        ),
+        body:
+          request.method === "GET"
+            ? undefined
+            : (nativeRequestBodies.get(request) ??
+              JSON.stringify(request.body)),
+        signal: controller.signal,
+        redirect: "manual",
       });
-      if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+      touch();
+      if (
+        response.status >= 300 &&
+        response.status < 400 &&
+        response.status !== 304
+      ) {
         await response.body?.cancel();
-        throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, message: 'Upstream redirect refused; configure the final approved API base URL.', statusCode: 502 });
+        throw new GatewayError({
+          code: ErrorCode.CODEX_UNAVAILABLE,
+          message:
+            "Upstream redirect refused; configure the final approved API base URL.",
+          statusCode: 502,
+        });
       }
-      const rateLimits = Object.fromEntries([...response.headers].filter(([name, value]) => /^x-ratelimit-(limit|remaining|reset)-/.test(name) && value.length <= 100 && /^(?:[\d.]+(?:ms|s|m|h|d)?\s*)+$/.test(value)));
-      await prisma.nativeProvider.update({ where: { id: provider.id }, data: { health: { checkedAt: new Date().toISOString(), status: response.status, rateLimits, quotaAvailable: Object.keys(rateLimits).length > 0 } } });
+      const rateLimits = Object.fromEntries(
+        [...response.headers].filter(
+          ([name, value]) =>
+            /^x-ratelimit-(limit|remaining|reset)-/.test(name) &&
+            value.length <= 100 &&
+            /^(?:[\d.]+(?:ms|s|m|h|d)?\s*)+$/.test(value),
+        ),
+      );
+      this.queue.defer(
+        "provider-health:" + provider.id,
+        () =>
+          prisma.nativeProvider.update({
+            where: { id: provider.id },
+            data: {
+              health: {
+                checkedAt: new Date().toISOString(),
+                status: response.status,
+                rateLimits,
+                quotaAvailable: Object.keys(rateLimits).length > 0,
+              },
+            },
+          }),
+        1000,
+      );
       if (response.status === 429) {
         const reset = providerResetAt(response.headers);
-        await prisma.codexAccount.update({ where: { id: provider.accountId }, data: { status: 'RATE_LIMITED', rateLimitResetAt: reset && Number.isFinite(reset.getTime()) ? reset : null, lastErrorCode: 'RATE_LIMITED' } });
+        await prisma.codexAccount.update({
+          where: { id: provider.accountId },
+          data: {
+            status: "RATE_LIMITED",
+            rateLimitResetAt:
+              reset && Number.isFinite(reset.getTime()) ? reset : null,
+            lastErrorCode: "RATE_LIMITED",
+          },
+        });
       } else if (response.status === 401) {
-        await prisma.codexAccount.update({ where: { id: provider.accountId }, data: { status: 'REAUTH_REQUIRED', lastErrorCode: 'UNAUTHORIZED' } });
+        await prisma.codexAccount.update({
+          where: { id: provider.accountId },
+          data: { status: "REAUTH_REQUIRED", lastErrorCode: "UNAUTHORIZED" },
+        });
       }
-      reply.code(response.status).header('X-Nexus-Account-Id', provider.accountId).header('X-Nexus-Transport', 'native');
-      for (const [name, value] of response.headers) if (!name.startsWith('x-nexus-') && !['set-cookie', 'connection', 'transfer-encoding', 'content-encoding', 'content-length', 'www-authenticate', 'location'].includes(name)) reply.header(name, value);
-      reply.header('Cache-Control', 'no-store').header('X-Accel-Buffering', 'no');
-      if (!response.body) { reply.send(); return true; }
-      const sse = response.headers.get('content-type')?.includes('text/event-stream');
-      if (!sse) {
-        // Bounded inspection, original bytes returned. No unknown JSON fields are discarded.
-        const chunks: Uint8Array[] = []; let size = 0;
-        for await (const chunk of Readable.fromWeb(response.body as never)) {
-          size += chunk.length;
-          if (size > this.config.NATIVE_BODY_LIMIT_BYTES) { controller.abort(); throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, message: 'Upstream non-streaming response exceeds the configured body limit.', statusCode: 502 }); }
-          chunks.push(chunk);
-        }
-        const buffer = Buffer.concat(chunks);
-        if (response.ok && response.headers.get('content-type')?.includes('json')) { let parsed; try { parsed = JSON.parse(buffer.toString()); } catch {} if (parsed) await this.observe(key, provider.accountId, parsed); }
-        reply.send(buffer);
-      } else {
-        let pending = '';
-        const decoder = new TextDecoder();
-        const observer = new Transform({ transform: (chunk, _encoding, callback) => {
-          pending += decoder.decode(chunk, { stream: true });
-          const events = pending.split(/\r?\n\r?\n/); pending = events.pop() ?? '';
-          if (pending.length > this.config.NATIVE_BODY_LIMIT_BYTES) { callback(new Error('Upstream SSE event exceeds configured limit.')); return; }
-          const inspect = async () => {
-            for (const event of events) {
-              const data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-              let parsed; try { parsed = JSON.parse(data); } catch { continue; }
-              await this.observe(key, provider.accountId, parsed);
+      reply
+        .code(response.status)
+        .header("X-Nexus-Account-Id", provider.accountId)
+        .header("X-Nexus-Transport", "native");
+      for (const [name, value] of response.headers)
+        if (
+          !name.startsWith("x-nexus-") &&
+          ![
+            "set-cookie",
+            "connection",
+            "transfer-encoding",
+            "content-encoding",
+            "content-length",
+            "www-authenticate",
+            "location",
+          ].includes(name)
+        )
+          reply.header(name, value);
+      reply
+        .header("Cache-Control", "no-store")
+        .header("X-Accel-Buffering", "no");
+      if (!response.body) {
+        reply.send();
+        return true;
+      }
+      const sse = response.headers
+        .get("content-type")
+        ?.includes("text/event-stream");
+      const json =
+        response.ok && response.headers.get("content-type")?.includes("json");
+      let pending = "";
+      const decoder = new TextDecoder();
+      const inspect = (value: unknown) => {
+        void this.observe(key, provider.accountId, value).catch(() => {
+          controller.abort();
+        });
+      };
+      const identifiers = new ResponseIdentifierObserver(inspect);
+      const observer = new Transform({
+        transform: (chunk, _encoding, callback) => {
+          touch();
+          // Forward the original bytes. Metadata persistence never blocks a streaming chunk.
+          if (sse) {
+            pending += decoder.decode(chunk, { stream: true });
+            const events = pending.split(/\r?\n\r?\n/);
+            pending = events.pop() ?? "";
+            if (pending.length > this.config.NATIVE_BODY_LIMIT_BYTES) {
+              callback(
+                new Error("Upstream SSE event exceeds configured limit."),
+              );
+              return;
             }
-          };
-          void inspect().then(() => callback(null, chunk), error => callback(error));
-        } });
-        for (const [name, value] of Object.entries(reply.getHeaders())) if (value !== undefined) reply.raw.setHeader(name, value);
-        reply.hijack(); reply.raw.statusCode = response.status;
-        await pipeline(Readable.fromWeb(response.body as never), observer, reply.raw, { signal: controller.signal });
-      }
-      if (response.ok) await prisma.codexAccount.update({ where: { id: provider.accountId }, data: { lastSuccessAt: new Date() } });
+            for (const event of events) {
+              if (
+                !event.includes("response.created") &&
+                !event.includes("response.completed")
+              )
+                continue;
+              const data = event
+                .split(/\r?\n/)
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trimStart())
+                .join("\n");
+              try {
+                inspect(JSON.parse(data));
+              } catch {
+                /* Unknown events remain byte-for-byte intact. */
+              }
+            }
+          } else if (json)
+            identifiers.feed(decoder.decode(chunk, { stream: true }));
+          callback(null, chunk);
+        },
+      });
+      for (const [name, value] of Object.entries(reply.getHeaders()))
+        if (value !== undefined) reply.raw.setHeader(name, value);
+      reply.hijack();
+      reply.raw.statusCode = response.status;
+      await pipeline(
+        Readable.fromWeb(response.body as never),
+        observer,
+        reply.raw,
+        { signal: controller.signal },
+      );
+      if (response.ok)
+        this.queue.defer(
+          "account-success:" + provider.accountId,
+          () =>
+            prisma.codexAccount.update({
+              where: { id: provider.accountId },
+              data: { lastSuccessAt: new Date() },
+            }),
+          10000,
+        );
       return true;
     } catch (error) {
-      await prisma.nativeProvider.update({ where: { id: provider.id }, data: { health: { checkedAt: new Date().toISOString(), phase: 'transport_interrupted', aborted: controller.signal.aborted } } }).catch(() => {});
-      if (reply.raw.headersSent || reply.raw.destroyed) { reply.raw.destroy(); return true; }
+      this.queue.defer("provider-health:" + provider.id, () =>
+        prisma.nativeProvider.update({
+          where: { id: provider.id },
+          data: {
+            health: {
+              checkedAt: new Date().toISOString(),
+              phase: "transport_interrupted",
+              aborted: controller.signal.aborted,
+            },
+          },
+        }),
+      );
+      if (reply.raw.headersSent || reply.raw.destroyed) {
+        reply.raw.destroy();
+        return true;
+      }
       if (error instanceof GatewayError) throw error;
-      throw new GatewayError({ code: ErrorCode.CODEX_UNAVAILABLE, message: controller.signal.aborted ? 'Native upstream request cancelled or timed out.' : 'Native upstream connection failed. No retry or account switch was performed.', statusCode: controller.signal.aborted ? 504 : 502 });
-    } finally { clearTimeout(timeout); reply.raw.off('close', disconnect); this.queue.releaseUserSlot(key.ownerId); }
+      throw new GatewayError({
+        code: ErrorCode.CODEX_UNAVAILABLE,
+        message: controller.signal.aborted
+          ? "Native upstream request cancelled or timed out."
+          : "Native upstream connection failed. No retry or account switch was performed.",
+        statusCode: controller.signal.aborted ? 504 : 502,
+      });
+    } finally {
+      controller.abort();
+      untrack();
+      clearTimeout(idle);
+      clearTimeout(timeout);
+      reply.raw.off("close", disconnect);
+      this.queue.releaseUserSlot(key.ownerId);
+    }
+  }
+}
+
+// Retain only bounded top-level JSON string tokens, never the response body.
+class ResponseIdentifierObserver {
+  private depth = 0;
+  private quoted = false;
+  private escaped = false;
+  private token = "";
+  private key = "";
+  private expectKey = false;
+  private isKey = false;
+  private id?: string;
+  private object?: string;
+  private done = false;
+  constructor(private readonly observed: (value: unknown) => void) {}
+  feed(chunk: string) {
+    if (this.done) return;
+    for (const char of chunk) {
+      if (this.quoted) {
+        if (this.escaped) {
+          this.escaped = false;
+          if (this.token.length <= 2048) this.token += char;
+          continue;
+        }
+        if (char === "\\") {
+          this.escaped = true;
+          if (this.token.length <= 2048) this.token += char;
+          continue;
+        }
+        if (char !== '"') {
+          if (this.token.length <= 2048) this.token += char;
+          continue;
+        }
+        this.quoted = false;
+        if (this.depth === 1 && this.token.length <= 2048) {
+          let value: string;
+          try {
+            value = JSON.parse('"' + this.token + '"');
+          } catch {
+            continue;
+          }
+          if (this.isKey) {
+            this.key = value;
+            this.expectKey = false;
+          } else if (this.key === "id") this.id = value;
+          else if (this.key === "object") this.object = value;
+          if (this.id && this.object === "response") {
+            this.done = true;
+            this.observed({ id: this.id, object: this.object });
+            return;
+          }
+        }
+      } else if (char === '"') {
+        this.quoted = true;
+        this.token = "";
+        this.isKey = this.depth === 1 && this.expectKey;
+      } else if (char === "{" || char === "[") {
+        this.depth++;
+        if (this.depth === 1 && char === "{") this.expectKey = true;
+      } else if (char === "}" || char === "]") this.depth--;
+      else if (char === "," && this.depth === 1) {
+        this.expectKey = true;
+        this.key = "";
+      }
+    }
   }
 }

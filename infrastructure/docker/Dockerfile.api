@@ -1,34 +1,27 @@
-FROM node:22-bookworm-slim AS base
-RUN corepack enable && npm install -g pnpm@12.29.0
+FROM node:22-bookworm-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN corepack disable && npm install -g pnpm@12.29.0
 WORKDIR /app
-
-FROM base AS builder
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* tsconfig.base.json ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages ./packages
 COPY apps/api ./apps/api
-RUN pnpm install --frozen-lockfile || pnpm install
-RUN pnpm --filter @nexus/database generate
-RUN pnpm --filter @nexus/config build && \
-    pnpm --filter @nexus/shared build && \
-    pnpm --filter @nexus/security build && \
-    pnpm --filter @nexus/database build && \
-    pnpm --filter @nexus/auth build && \
-    pnpm --filter @nexus/codex-adapter build && \
-    pnpm --filter @nexus/api build
+COPY scripts/copy-prisma-runtime.mjs ./scripts/copy-prisma-runtime.mjs
+RUN pnpm install --frozen-lockfile
+RUN pnpm --filter @nexus/api... build
+RUN pnpm --filter @nexus/api deploy --prod --legacy /out/api
+RUN node scripts/copy-prisma-runtime.mjs /app/packages/database/package.json /out/api/package.json
+
+FROM builder AS migrations
+CMD ["pnpm", "--filter", "@nexus/database", "migrate:deploy"]
 
 FROM node:22-bookworm-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends curl openssl && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @openai/codex@0.166.0
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 1001 nexus && useradd --system --uid 1001 --gid nexus nexus
 WORKDIR /app
-ENV NODE_ENV=production
-
-COPY --from=builder --chown=nexus:nexus /app ./
-RUN mkdir -p /app/workspaces && chown -R nexus:nexus /app/workspaces
-
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=4000 CODEX_BIN_PATH=bundled
+COPY --from=builder --chown=nexus:nexus /out/api ./
+RUN mkdir -p /app/workspaces && chown nexus:nexus /app/workspaces
 USER nexus
 EXPOSE 4000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS http://localhost:4000/health || exit 1
-
-CMD ["node", "apps/api/dist/index.js"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD node -e "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+CMD ["node", "dist/index.js"]

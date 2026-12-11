@@ -10,8 +10,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@openai/codex": "0.166.0",
     "@nexus/config": "workspace:*",
     "@nexus/security": "workspace:*",
     "@nexus/shared": "workspace:*"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }

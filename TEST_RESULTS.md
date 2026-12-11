@@ -1,5 +1,12 @@
 # Test results
 
+Codex-api follow-up: **94/94 tests passed in 13 files**. Four new regression
+cases cover developer additional_tools, stored continuation, malformed-item
+errors and tool_choice=none. API build passed. The user's actual codex-api
+wrapper/profile completed a read-only ephemeral CLI turn using gpt-5.6-luna,
+with final assistant text NEXUS_CLIENT_OK and turn.completed. Secrets were not
+included in the diagnostic input-shape capture or result summary.
+
 Follow-up model discovery fix: the full suite was rerun with the official pinned
 Codex 0.166.0: **90 tests passed in 13 files**, including two new bundled-binary
 resolution/backward-compatibility tests. Build and production audit passed (0

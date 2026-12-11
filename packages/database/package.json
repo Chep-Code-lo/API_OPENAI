@@ -17,5 +17,9 @@
   },
   "devDependencies": {
     "prisma": "^6.8.2"
-  }
+  },
+  "files": [
+    "dist",
+    "prisma"
+  ]
 }
