@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import {
   assertAccountOwnership,
@@ -19,6 +20,7 @@ import {
 import { requireAuth } from '../middleware/auth.js';
 import {
   createMockDevAccount,
+  getAuthorizedCodexContext,
   getAccountById,
   listAccounts,
   testAccountConnection,
@@ -29,6 +31,7 @@ import { getEffectiveSiwcConfig } from '../services/siwc-config.js';
 import { CodexLoginService } from '../services/codex-login.js';
 import { refreshAccountQuota } from '../services/account-health.js';
 
+const resetOperations = new Map<string, { key: string; operation: Promise<unknown> }>();
 const OAUTH_TX_COOKIE = 'nexus_siwc_tx';
 
 export function registerAccountRoutes(
@@ -47,6 +50,30 @@ export function registerAccountRoutes(
     const { id } = request.params as { id: string };
     return { quota: await refreshAccountQuota(id, request.authUser!.id, config, codexAdapter) };
   });
+  app.post('/api/v1/accounts/:id/reset-credit', { preHandler: requireAuth }, async request => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ confirmed: z.literal(true), idempotencyKey: z.string().uuid(), creditId: z.string().min(1).max(512).optional() }).parse(request.body);
+    const ownerId = request.authUser!.id;
+    const auth = await getAuthorizedCodexContext(id, ownerId, config, true);
+    if (await prisma.nativeProvider.findUnique({ where: { accountId: id }, select: { id: true } }) || !codexAdapter.consumeResetCredit) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Reset credits require an officially connected ChatGPT App Server account.' });
+    const running = resetOperations.get(id);
+    if (running) {
+      if (running.key === body.idempotencyKey) return running.operation;
+      throw new GatewayError({ code: ErrorCode.CONFLICT, statusCode: 409, message: 'A reset operation is already pending for this account.' });
+    }
+    const operation = (async () => {
+      await prisma.auditLog.create({ data: { actorId: ownerId, action: 'RESET_CREDIT_REQUESTED', targetType: 'CodexAccount', targetId: id, metadata: { idempotencyKey: body.idempotencyKey, confirmed: true } } });
+      // The upstream owns eligibility and enforces idempotency, including retries
+      // after an ambiguous timeout. Never generate a replacement key server-side.
+      const result = await codexAdapter.consumeResetCredit!(auth, { idempotencyKey: body.idempotencyKey, ...(body.creditId ? { creditId: body.creditId } : {}) });
+      await prisma.auditLog.create({ data: { actorId: ownerId, action: 'RESET_CREDIT_RESULT', targetType: 'CodexAccount', targetId: id, metadata: { idempotencyKey: body.idempotencyKey, outcome: result.outcome } } });
+      let quota; try { quota = await refreshAccountQuota(id, ownerId, config, codexAdapter); } catch { /* A failed refresh must not automatically repeat redemption. */ }
+      return { outcome: result.outcome, quota };
+    })();
+    resetOperations.set(id, { key: body.idempotencyKey, operation });
+    try { return await operation; } finally { resetOperations.delete(id); }
+  });
+
   app.delete('/api/v1/accounts/login/:loginId', { preHandler: requireAuth }, async (request) => {
     const { loginId } = request.params as { loginId: string };
     await codexLogins.cancel(loginId, request.authUser!.id);

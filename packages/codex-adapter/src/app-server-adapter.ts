@@ -512,17 +512,18 @@ export class AppServerCodexAdapter implements CodexAdapter {
     const lease = await this.acquireTransport(auth);
     try {
       const result = await lease.transport.request<{
+        rateLimitResetCredits?: { availableCount: number; credits: Array<{ id: string; resetType: string; status: string; expiresAt: number | null; title: string | null }> | null } | null;
         rateLimits?: Record<string, unknown>;
         rateLimitsByLimitId?: Record<string, Record<string, unknown>>;
       }>("account/rateLimits/read", {});
-      const snapshots = result.rateLimitsByLimitId
+      const snapshots = result.rateLimitsByLimitId && Object.keys(result.rateLimitsByLimitId).length
         ? Object.entries(result.rateLimitsByLimitId)
         : [["default", result.rateLimits ?? {}] as const];
       const windows: CodexRateLimits["windows"] = [];
       for (const [limitId, snapshot] of snapshots)
         for (const name of ["primary", "secondary"]) {
           const window = snapshot[name] as Record<string, unknown> | null;
-          if (window && typeof window.usedPercent === "number")
+          if (window && typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent))
             windows.push({
               name: `${limitId}:${name}`,
               usedPercent: Math.max(0, Math.min(100, window.usedPercent)),
@@ -537,6 +538,7 @@ export class AppServerCodexAdapter implements CodexAdapter {
             });
         }
       return {
+        ...(result.rateLimitResetCredits ? { resetCredits: result.rateLimitResetCredits } : {}),
         available: windows.length > 0,
         windows,
         note: windows.length
@@ -546,6 +548,11 @@ export class AppServerCodexAdapter implements CodexAdapter {
     } finally {
       lease.release();
     }
+  }
+  async consumeResetCredit(auth: CodexAuthContext, params: { idempotencyKey: string; creditId?: string }): Promise<{ outcome: string }> {
+    const lease = await this.acquireTransport(auth);
+    try { return await lease.transport.request('account/rateLimitResetCredit/consume', params); }
+    finally { lease.release(); }
   }
   async shutdown(accountId?: string): Promise<void> {
     if (accountId) {

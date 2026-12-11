@@ -32,6 +32,7 @@ export interface CodexRateLimits {
     resetsAt: string | null;
     windowMinutes: number | null;
   }>;
+  resetCredits?: { availableCount: number; credits: Array<{ id: string; resetType: string; status: string; expiresAt: number | null; title: string | null }> | null };
   hasCredits?: boolean;
   note: string;
 }
@@ -90,6 +91,7 @@ export interface CodexAdapter {
     params: { threadId: string; turnId: string },
   ): Promise<void>;
   readUsage(auth: CodexAuthContext): Promise<CodexUsageInfo>;
+  consumeResetCredit?(auth: CodexAuthContext, params: { idempotencyKey: string; creditId?: string }): Promise<{ outcome: string }>;
   readRateLimits?(auth: CodexAuthContext): Promise<CodexRateLimits>;
   acquireTransport?(
     auth: CodexAuthContext,

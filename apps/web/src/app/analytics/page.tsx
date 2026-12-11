@@ -9,6 +9,7 @@ export default function AnalyticsPage() {
     queryKey: ['usage'],
     queryFn: () =>
       apiFetch<{
+        tokens: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; cachedInputTokens: number | null; reasoningTokens: number | null; measuredRequests: number; note: string };
         summary: {
           totalTurns: number;
           completedTurns: number;
@@ -39,6 +40,10 @@ export default function AnalyticsPage() {
           </p>
         </div>
 
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+          {([['Input', data?.tokens?.inputTokens], ['Output', data?.tokens?.outputTokens], ['Total', data?.tokens?.totalTokens], ['Cached input', data?.tokens?.cachedInputTokens], ['Reasoning', data?.tokens?.reasoningTokens]] as const).map(([label, value]) => <div key={label} className="rounded border border-[var(--border)] p-4"><div className="text-xs text-[var(--muted-fg)]">{label}</div><div className="text-lg font-semibold">{value == null ? 'UNAVAILABLE' : value.toLocaleString()}</div></div>)}
+        </div>
+        <p className="text-xs text-[var(--muted-fg)]">{data?.tokens?.measuredRequests ?? 0} requests with provider-reported usage. Cached tokens are included in input; reasoning tokens are included in output. Missing values are not estimated. Historical requests cannot be backfilled.</p>
         <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
           <table className="w-full text-sm text-left">
             <thead className="border-b border-[var(--border)] text-xs text-[var(--muted-fg)]">

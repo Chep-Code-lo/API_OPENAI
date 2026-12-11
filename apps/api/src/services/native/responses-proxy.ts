@@ -1,3 +1,4 @@
+import { readTokenUsage, recordTokenUsage } from '../token-usage.js';
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -35,6 +36,9 @@ export class NativeResponsesProxy {
         String(object.type).startsWith("response."))
     )
       await this.sessions.bind(key.id, accountId, "response", response.id);
+    const usage = readTokenUsage(response.usage);
+    if (typeof response.id === 'string' && usage) recordTokenUsage(this.queue, accountId, response.id, typeof response.model === 'string' ? response.model : undefined, 'native', usage);
+
   }
 
   async handle(
@@ -247,7 +251,9 @@ export class NativeResponsesProxy {
             for (const event of events) {
               if (
                 !event.includes("response.created") &&
-                !event.includes("response.completed")
+                !event.includes("response.completed") &&
+                !event.includes("response.incomplete") &&
+                !event.includes("response.failed")
               )
                 continue;
               const data = event
@@ -334,11 +340,20 @@ class ResponseIdentifierObserver {
   private isKey = false;
   private id?: string;
   private object?: string;
-  private done = false;
+  private bound = false;
+  private usageText = '';
+  private collectingUsage = false;
+  private usage?: unknown;
+  private model?: string;
   constructor(private readonly observed: (value: unknown) => void) {}
   feed(chunk: string) {
-    if (this.done) return;
+
     for (const char of chunk) {
+      if (!this.quoted && this.depth === 1 && this.key === 'usage' && char === '{') { this.collectingUsage = true; this.usageText = ''; }
+      if (this.collectingUsage) {
+        this.usageText += char;
+        if (this.usageText.length > 16384) { this.collectingUsage = false; this.usageText = ''; }
+      }
       if (this.quoted) {
         if (this.escaped) {
           this.escaped = false;
@@ -367,10 +382,10 @@ class ResponseIdentifierObserver {
             this.expectKey = false;
           } else if (this.key === "id") this.id = value;
           else if (this.key === "object") this.object = value;
-          if (this.id && this.object === "response") {
-            this.done = true;
-            this.observed({ id: this.id, object: this.object });
-            return;
+          else if (this.key === "model") this.model = value;
+          if (this.id && this.object === "response" && !this.bound) {
+            this.bound = true;
+            this.observed({ id: this.id, object: this.object, model: this.model, usage: this.usage });
           }
         }
       } else if (char === '"') {
@@ -380,7 +395,15 @@ class ResponseIdentifierObserver {
       } else if (char === "{" || char === "[") {
         this.depth++;
         if (this.depth === 1 && char === "{") this.expectKey = true;
-      } else if (char === "}" || char === "]") this.depth--;
+      } else if (char === "}" || char === "]") {
+        this.depth--;
+        if (this.collectingUsage && this.depth === 1) {
+          this.collectingUsage = false;
+          try { this.usage = JSON.parse(this.usageText); } catch {}
+          this.usageText = '';
+          if (this.id) this.observed({ id: this.id, object: this.object, model: this.model, usage: this.usage });
+        }
+      }
       else if (char === "," && this.depth === 1) {
         this.expectKey = true;
         this.key = "";

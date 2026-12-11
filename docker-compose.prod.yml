@@ -112,6 +112,7 @@ services:
 
   cloudflared:
     <<: *runtime
+    profiles: [tunnel]
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
     command: [tunnel, --no-autoupdate, run]
     environment:

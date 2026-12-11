@@ -42,7 +42,7 @@ const NAV_ITEMS = [
   { href: "/health", label: "System Health", icon: Activity },
 ];
 
-export function DashboardShell({ children }: { children: React.ReactNode }) {
+export function DashboardShell({ children, wide = false }: { children: React.ReactNode; wide?: boolean }) {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -170,7 +170,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        <main className="flex-1 p-4 md:p-8 max-w-7xl w-full mx-auto">
+        <main className={cn("flex-1 min-w-0 w-full mx-auto p-4 md:p-6 xl:p-8", !wide && "max-w-7xl")}>
           {children}
         </main>
       </div>

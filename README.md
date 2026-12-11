@@ -70,7 +70,7 @@ Dùng riêng `docker-compose.prod.yml`, không merge file Compose development. S
 Điền `.env` theo `.env.example`:
 
 - Giữ nguyên `ENCRYPTION_MASTER_KEY`, credential, volume và database cũ khi nâng cấp. `DATABASE_URL` dùng host `postgres:5432` trong Compose; mật khẩu trong URL phải được URL-encode. Có thể đặt `connection_limit` và `pool_timeout`; mặc định mỗi process dùng 5 connection và chờ pool tối đa 10 giây.
-- `APP_URL=https://dashboard.example.com`, `API_URL=https://api.example.com`, `CORS_ORIGIN=https://dashboard.example.com`, `COOKIE_SECURE=true`.
+- `APP_URL=https://dashboard.hackerlo.online`, `API_URL=https://api.hackerlo.online`, `CORS_ORIGIN=https://dashboard.hackerlo.online`, `COOKIE_SECURE=true`.
 - `CF_ACCESS_ISSUER=https://<team>.cloudflareaccess.com`, `CF_ACCESS_AUD=<Application AUD>`, `TUNNEL_TOKEN=<tunnel token>`.
 - `MANAGEMENT_OWNER_ID`: UUID Owner hiện có nếu có nhiều Owner. Nếu email Access khác email Owner, khai báo chính xác `MANAGEMENT_ALLOWED_EMAILS`; không dùng wildcard. Nếu để trống danh sách này, email JWT phải khớp Owner.
 - Production Compose bắt buộc `MANAGEMENT_AUTH_MODE=cloudflare`; thiếu cấu hình hợp lệ sẽ từ chối Dashboard/Management API. Không có mật khẩu hoặc session Gateway dự phòng.
@@ -79,8 +79,8 @@ Trong Cloudflare tạo hai public hostname của cùng Tunnel:
 
 | Hostname | Service nội bộ | Bảo vệ |
 | --- | --- | --- |
-| `dashboard.example.com` | `http://nginx:8080` | Cloudflare Access application trên **toàn bộ hostname**, policy chỉ cho Owner |
-| `api.example.com` | `http://nginx:8081` | Không áp Cloudflare Access; chỉ mở `/v1/*` và `/mcp` |
+| `dashboard.hackerlo.online` | `http://nginx:8080` | Cloudflare Access application trên **toàn bộ hostname**, policy chỉ cho Owner |
+| `api.hackerlo.online` | `http://nginx:8081` | Không áp Cloudflare Access; chỉ mở `/v1/*` và `/mcp` |
 
 Backend tự xác minh chữ ký JWT qua JWKS, issuer, audience, thời hạn và email Owner; không tin email header chưa ký. Nginx kiểm tra quyền trước khi phục vụ Dashboard. `/v1/*` chỉ nhận Gateway API Key dạng `Authorization: Bearer sk-nexus-...`; `/mcp` chỉ nhận token quản lý riêng `mcp-nexus-...`. Cookie Access không cấp quyền inference hoặc MCP. Frontend production gọi Management API cùng origin Dashboard.
 
@@ -138,3 +138,36 @@ routing và failover có giới hạn an toàn. Xem [MCP, routing và giới h�
 - [Báo cáo kiểm thử thực tế](docs/TEST_REPORT.md)
 - [Nhật ký thay đổi](docs/CHANGELOG.md)
 
+
+## Cấu hình VPS Hackerlo
+
+Tại `/opt/nexus-gateway`, dùng `.env.production.example` làm mẫu `.env`. Điền secret mạnh và thông tin Cloudflare trên VPS; giữ nguyên khóa mã hóa nếu nhập dữ liệu cũ. Không ghi đè `.env` đang có khi nâng cấp.
+
+- Dashboard/Management: `https://dashboard.hackerlo.online` → Tunnel service `http://nginx:8080`. Access application bảo vệ toàn bộ hostname này.
+- API Base URL: `https://api.hackerlo.online/v1`; MCP: `https://api.hackerlo.online/mcp` → service `http://nginx:8081`. Không tạo Access application/policy wildcard bao phủ hostname API.
+- `TUNNEL_TOKEN`, `CF_ACCESS_ISSUER`, `CF_ACCESS_AUD` để trống trong mẫu. Thiếu JWT hợp lệ thì Dashboard/Management bị từ chối; không ảnh hưởng cơ chế Bearer key của inference/MCP.
+- Connector riêng nằm trong profile `tunnel`, chỉ bật sau khi điền token. Giữ nguyên connector/Tunnel của ứng dụng khác. Nếu tự cấu hình connector ngoài Compose, nó cần truy cập network ingress của stack; không publish cổng host để kết nối.
+
+Sau khi điền `.env` (bao gồm `OWNER_EMAIL` trên database mới), chạy:
+
+```bash
+cd /opt/nexus-gateway
+docker compose -p nexus-gateway -f docker-compose.prod.yml up -d postgres
+docker compose -p nexus-gateway -f docker-compose.prod.yml --profile tools run --rm migrations
+docker compose -p nexus-gateway -f docker-compose.prod.yml build api worker web
+docker compose -p nexus-gateway -f docker-compose.prod.yml run --rm --no-deps api node node_modules/@nexus/database/dist/provision-owner.js
+docker compose -p nexus-gateway -f docker-compose.prod.yml --profile tunnel up -d
+```
+
+Bỏ lệnh provision Owner nếu đã có Owner. Không dùng `down -v`. Nginx là router nội bộ duy nhất: SSE không buffer, WebSocket upgrade được giữ, HTTP upstream dùng keep-alive. Frontend gọi Management API cùng origin Dashboard; các port nội bộ không publish ra VPS.
+
+### Bổ sung API và token usage
+
+- `POST /v1/responses/input_tokens`: đếm trước input token qua native upstream nếu hỗ trợ; App Server trả 501, không ước lượng.
+- `GET /v1/models/:id`: đọc model của tài khoản được cấp quyền; native provider chuyển tiếp upstream.
+- `GET /v1/responses/:id/input_items`: chuyển tiếp native với session affinity; không chuyển state giữa tài khoản.
+- `GET /api/v1/usage/tokens?days=30`: Management auth, tổng hợp token đã quan sát và 100 request gần nhất; có thể lọc `accountId`. `/api/v1/usage` và Analytics cũng có tổng token.
+- Responses trả `usage`; Chat Completions trả `usage` và hỗ trợ `stream_options.include_usage`. Số liệu chỉ lấy từ upstream; absent là unknown, không phải 0. Cached input nằm trong input; reasoning nằm trong output.
+- Native HTTP/SSE/WebSocket ghi nhận usage theo response ID, chống đếm trùng khi truy xuất/replay. Bridge lấy notification token usage của thread riêng cho mỗi request. Tool-boundary hoặc stream ngắt trước khi nhận usage có thể không có số liệu; không suy đoán chi phí hay quota từ token.
+- Chưa bổ sung Files upload, embeddings, images generation, audio/realtime hay Conversations API: không có implementation/upstream kiểm chứng trong Gateway hiện tại. App Server không thay thế toàn bộ OpenAI API; `/responses/compact`, response retrieval/cancel và Codex catalog vẫn tùy native provider. Không coi HTTP 200 là bằng chứng đầy đủ.
+- Migration `202612110002_inference_usage` chỉ thêm cột/index, giữ nguyên dữ liệu cũ; chỉ request sau nâng cấp mới có token thống kê. Lưu nền có giới hạn nên không dùng thống kê Gateway làm hóa đơn thanh toán.

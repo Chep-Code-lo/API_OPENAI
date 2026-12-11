@@ -1,3 +1,4 @@
+import { readTokenUsage, type TokenUsage } from './token-usage.js';
 import { randomUUID } from "node:crypto";
 import type { AppConfig } from "@nexus/config";
 import {
@@ -33,6 +34,7 @@ export interface ReasoningEvent {
 export interface InferenceResult {
   text: string;
   calls: Item[];
+  usage?: TokenUsage;
   reasoning?: Item[];
 }
 export type ResponseRunner = (
@@ -246,7 +248,7 @@ function historyItems(items: Item[], tools: Tool[]): Item[] {
           : Array.isArray(item.content)
             ? item.content.map((part) => ({
                 ...part,
-                type: role === "assistant" ? "output_text" : "input_text",
+                type: part.type === "input_image" ? "input_image" : role === "assistant" ? "output_text" : "input_text",
               }))
             : item.content;
       return { type: "message", role, content };
@@ -265,6 +267,7 @@ export function createResponseRunner(
   return async (auth, input, onText, signal, onReasoning) => {
     const tools = clientTools(input.tools);
     if (adapter.mode === "mock") {
+      if (input.input.some(item => Array.isArray(item.content) && item.content.some((part: Item) => part.type === 'input_image'))) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Mock mode cannot process images. Use a real vision-capable account/provider.' });
       const thread = await adapter.startThread(auth, { modelId: input.model });
       const result = await adapter.runTurn(
         auth,
@@ -308,6 +311,7 @@ export function createResponseRunner(
     let threadId = "";
     let turnId = "";
     let text = "";
+    let usage: TokenUsage | undefined;
     const calls: Item[] = [];
     const summaries = new Map<string, Map<number, string>>();
     const reasoning = (): Item[] =>
@@ -325,7 +329,7 @@ export function createResponseRunner(
       finish = (result) => {
         if (!settled) {
           settled = true;
-          resolve(result);
+          resolve({ ...result, ...(usage ? { usage } : {}) });
         }
       };
       fail = (error) => {
@@ -396,6 +400,12 @@ export function createResponseRunner(
       if (settled || event.params.threadId !== threadId) return;
       clearTimeout(idle);
       idle = setTimeout(onAbort, config.UPSTREAM_IDLE_TIMEOUT_MS);
+      if (event.method === 'thread/tokenUsage/updated') {
+        // This bridge uses one fresh ephemeral thread: total covers all upstream
+        // calls in this request, while last would lose earlier tool/retry usage.
+        usage = readTokenUsage((event.params.tokenUsage as Item)?.total) ?? usage;
+        return;
+      }
       if (event.method === "transport/closed") {
         fail(new Error("Codex app-server disconnected."));
         return;
@@ -497,13 +507,12 @@ export function createResponseRunner(
         );
       const history = historyItems(input.input, tools);
       const last = history.at(-1);
-      const lastContent =
-        last?.role === "user" &&
-        Array.isArray(last.content) &&
-        last.content.every((part: Item) => part.type === "input_text")
-          ? last.content.map((part: Item) => String(part.text)).join("\n")
-          : null;
-      if (lastContent !== null) history.pop();
+      const lastContent = last?.role === 'user' && Array.isArray(last.content)
+        ? last.content as Item[] : null;
+      const turnInput = lastContent?.map(part => part.type === 'input_image'
+        ? { type: 'image', url: part.image_url, ...(part.detail != null ? { detail: part.detail } : {}) }
+        : { type: 'text', text: String(part.text ?? '') });
+      if (lastContent) history.pop();
       if (history.length)
         await transport.request("thread/inject_items", {
           threadId,
@@ -514,14 +523,7 @@ export function createResponseRunner(
         {
           threadId,
           model: input.model,
-          input: [
-            {
-              type: "text",
-              text:
-                lastContent ??
-                "Continue from the supplied conversation and tool results.",
-            },
-          ],
+          input: turnInput ?? [{ type: 'text', text: 'Continue from the supplied conversation and tool results.' }],
           ...(input.reasoning?.effort
             ? { effort: input.reasoning.effort }
             : {}),

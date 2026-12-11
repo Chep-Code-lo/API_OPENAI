@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { AccountQuota } from "@/components/account-quota";
+import { useEffect, useState, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Plus,
@@ -31,12 +32,14 @@ interface Account {
   cooldownUntil?: string | null;
   quotaCheckedAt?: string | null;
   quotaSnapshot?: {
+    resetCredits?: { availableCount: number; credits: Array<{ id: string; resetType: string; status: string; expiresAt: number | null; title: string | null }> | null };
     available: boolean;
     note: string;
     windows: Array<{
       name: string;
       usedPercent: number;
       resetsAt: string | null;
+      windowMinutes?: number | null;
     }>;
   } | null;
 }
@@ -53,6 +56,31 @@ interface LoginStatus {
 
 export default function AccountsPage() {
   const queryClient = useQueryClient();
+  const resetKeys = useRef(new Map<string, string>());
+  const resetMutation = useMutation({
+    mutationFn: async ({ account, creditId }: { account: Account; creditId?: string }) => {
+      const key = account.id + ':' + (creditId ?? 'next');
+      const idempotencyKey = resetKeys.current.get(key) ?? crypto.randomUUID();
+      resetKeys.current.set(key, idempotencyKey);
+      const result = await apiFetch<{ outcome: string }>(`/api/v1/accounts/${account.id}/reset-credit`, { method: 'POST', body: JSON.stringify({ confirmed: true, idempotencyKey, creditId }) });
+      resetKeys.current.delete(key);
+      return result;
+    },
+    onSuccess: result => {
+      const messages: Record<string,string> = { reset: 'Đã sử dụng 1 lượt reset. Quota được lấy lại từ provider.', alreadyRedeemed: 'Yêu cầu này đã được thực hiện trước đó; không dùng thêm lượt.', nothingToReset: 'Provider cho biết chưa có giới hạn đủ điều kiện reset.', noCredit: 'Tài khoản không còn lượt reset khả dụng.' };
+      setActionError(messages[result.outcome] ?? `Kết quả provider: ${result.outcome}`);
+      void queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      void queryClient.invalidateQueries({ queryKey: ['account-detail'] });
+    },
+    onError: error => setActionError(`${error.message} Nếu chưa rõ kết quả, hãy cập nhật quota trước; retry cùng nút trong trang này dùng lại mã yêu cầu cũ.`),
+  });
+  const useReset = (account: Account, creditId?: string) => {
+    if (!window.confirm(`Dùng 1 lượt reset đã được cấp cho tài khoản "${account.label}"? Provider quyết định cửa sổ đủ điều kiện và thời điểm reset mới. Lượt đã dùng không thể hoàn tác. Đây không phải mua thêm lượt.`)) return;
+    resetMutation.mutate({ account, creditId });
+  };
+  const [now, setNow] = useState(Date.now());
+  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(timer); }, []);
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   useEffect(() => {
@@ -250,9 +278,24 @@ export default function AccountsPage() {
   });
 
   const accounts = data?.accounts ?? [];
+  const refreshAllQuotas = async () => {
+    if (refreshingQuotas) return;
+    setRefreshingQuotas(true); setActionError(null);
+    const eligible = accounts.filter(account => !['DISCONNECTED', 'DISABLED', 'REAUTH_REQUIRED'].includes(account.status));
+    let failures = 0;
+    try {
+      for (let offset = 0; offset < eligible.length; offset += 2) {
+        const results = await Promise.allSettled(eligible.slice(offset, offset + 2).map(account => apiFetch(`/api/v1/accounts/${account.id}/quota`, { method: 'POST' })));
+        failures += results.filter(result => result.status === 'rejected').length;
+      }
+      await queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      await queryClient.invalidateQueries({ queryKey: ['account-detail'] });
+      if (failures) setActionError(`${failures} tài khoản chưa cập nhật được quota. Dữ liệu cũ được giữ nguyên; kiểm tra kết nối hoặc cập nhật từng tài khoản.`);
+    } finally { setRefreshingQuotas(false); setNow(Date.now()); }
+  };
 
   return (
-    <DashboardShell>
+    <DashboardShell wide>
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
@@ -280,6 +323,10 @@ export default function AccountsPage() {
           </div>
         )}
 
+        <div className="space-y-2">
+          <button onClick={() => void refreshAllQuotas()} disabled={refreshingQuotas} className="rounded border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-50">{refreshingQuotas ? 'Đang cập nhật quota…' : 'Cập nhật quota tất cả tài khoản'}</button>
+          <p className="text-xs text-[var(--muted-fg)]">Quota do provider cung cấp. Còn % không phải số lượt tin nhắn; số lượt và số lần reset còn lại không được suy ra nếu provider không công bố. Đến hạn reset cần cập nhật để xác nhận quota mới.</p>
+        </div>
         <div className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
             <Search className="h-4 w-4 absolute left-3 top-2.5 text-[var(--muted-fg)]" />
@@ -306,93 +353,42 @@ export default function AccountsPage() {
           </select>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="border-b border-[var(--border)] text-xs text-[var(--muted-fg)]">
-              <tr>
-                <th className="px-4 py-3 font-medium">Label</th>
-                <th className="px-4 py-3 font-medium">Account</th>
-                <th className="px-4 py-3 font-medium">Plan</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Last Success</th>
-                <th className="px-4 py-3 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {isLoading ? (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-[var(--muted-fg)]"
-                  >
-                    Loading accounts...
-                  </td>
-                </tr>
-              ) : accounts.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-[var(--muted-fg)]"
-                  >
-                    No authorized accounts found. Click Add Account to connect
-                    via Sign in with ChatGPT.
-                  </td>
-                </tr>
-              ) : (
-                accounts.map((acc) => (
-                  <tr
-                    key={acc.id}
-                    className="hover:bg-[var(--muted)]/50 transition-colors"
-                  >
-                    <td className="px-4 py-3 font-medium">
-                      <button
-                        onClick={() => setSelectedId(acc.id)}
-                        className="hover:underline text-left"
-                      >
-                        {acc.label}
-                      </button>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div>{acc.displayName}</div>
-                      <div className="text-xs text-[var(--muted-fg)]">
-                        {acc.maskedEmail}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs">
-                      {acc.subscriptionPlan}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={acc.status} />
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[var(--muted-fg)]">
-                      {acc.lastSuccessAt
-                        ? new Date(acc.lastSuccessAt).toLocaleString()
-                        : "Never"}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-2">
-                      <button
-                        onClick={() => testMutation.mutate(acc.id)}
-                        disabled={testMutation.isPending}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--muted)]"
-                        title="Test connection & sync models"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        <span>Test</span>
-                      </button>
-                      <button
-                        onClick={() => disconnectMutation.mutate(acc.id)}
-                        className="inline-flex items-center gap-1 rounded border border-red-500/30 px-2 py-1 text-xs text-red-500 hover:bg-red-500/10"
-                        title="Disconnect account"
-                      >
-                        <Unplug className="h-3 w-3" />
-                        <span>Disconnect</span>
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+        <div className="space-y-4 min-w-0">
+          {isLoading ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-10 text-center text-[var(--muted-fg)]">Đang tải tài khoản…</div> : accounts.length === 0 ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-10 text-center text-[var(--muted-fg)]">Chưa có tài khoản phù hợp.</div> : accounts.map(acc => (
+            <article key={acc.id} className="min-w-0 rounded-2xl border border-[var(--border)] bg-[var(--card)] overflow-hidden">
+              <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-400 font-semibold">{acc.label.slice(0,1).toUpperCase()}</div>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2"><button onClick={() => setSelectedId(acc.id)} className="font-semibold text-base hover:text-indigo-400 break-all text-left">{acc.label}</button><span className="rounded-md bg-[var(--muted)] px-2 py-0.5 text-[10px] font-semibold tracking-wide">{acc.subscriptionPlan}</span><StatusBadge status={acc.status} /></div>
+                    <p className="break-all text-xs text-[var(--muted-fg)]" title={acc.displayName}>{acc.displayName}</p>
+                    {acc.maskedEmail !== acc.displayName && <p className="break-all text-xs text-[var(--muted-fg)]">{acc.maskedEmail}</p>}
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button onClick={() => quotaMutation.mutate(acc.id)} disabled={quotaMutation.isPending || refreshingQuotas} className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"><RefreshCw className="h-3.5 w-3.5" />Cập nhật quota</button>
+                  <button onClick={() => setSelectedId(acc.id)} className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--muted)]">Chi tiết</button>
+                  <button onClick={() => testMutation.mutate(acc.id)} disabled={testMutation.isPending} className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--muted)] disabled:opacity-50">Đồng bộ model</button>
+                  <button onClick={() => disconnectMutation.mutate(acc.id)} aria-label={`Ngắt kết nối ${acc.label}`} title="Ngắt kết nối" className="rounded-lg border border-red-500/20 p-2 text-red-400 hover:bg-red-500/10"><Unplug className="h-3.5 w-3.5" /></button>
+                </div>
+              </div>
+              <div className="grid min-w-0 grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 sm:px-5 sm:pb-5 xl:grid-cols-3">
+                <section className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4"><AccountQuota windows={acc.quotaSnapshot?.available ? acc.quotaSnapshot.windows : []} minutes={300} now={now} /></section>
+                <section className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4"><AccountQuota windows={acc.quotaSnapshot?.available ? acc.quotaSnapshot.windows : []} minutes={10080} now={now} /></section>
+                <section className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4 sm:col-span-2 xl:col-span-1">
+                  <h3 className="text-xs font-medium text-[var(--muted-fg)] mb-3">Lượt đặt lại giới hạn</h3>
+                  <div className="break-words text-xs">                      {acc.quotaSnapshot?.resetCredits ? <div className="space-y-2"><div>Có sẵn: {acc.quotaSnapshot.resetCredits.availableCount}</div>
+                        {acc.quotaSnapshot.resetCredits.credits?.filter(credit => credit.status === 'available').map(credit => <div key={credit.id} className="border border-[var(--border)] rounded p-2 space-y-1"><div>{credit.title ?? 'Lượt reset do OpenAI cấp'}</div><div>{credit.expiresAt ? `Hết hạn: ${new Date(credit.expiresAt*1000).toLocaleString()}` : 'Chưa có hạn dùng từ provider'}</div><button disabled={resetMutation.isPending || (credit.expiresAt != null && credit.expiresAt*1000 <= now)} onClick={() => useReset(acc, credit.id)} className="inline-flex rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 font-medium text-indigo-400 hover:bg-indigo-500/20 disabled:opacity-50">Dùng lượt đặt lại</button></div>)}
+                        {acc.quotaSnapshot.resetCredits.availableCount > 0 && (!acc.quotaSnapshot.resetCredits.credits || !acc.quotaSnapshot.resetCredits.credits.some(credit => credit.status === 'available')) && <button disabled={resetMutation.isPending} onClick={() => useReset(acc)} className="inline-flex rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 font-medium text-indigo-400 hover:bg-indigo-500/20 disabled:opacity-50">Dùng lượt đặt lại kế tiếp</button>}
+                      </div> : 'Provider/App Server chưa cung cấp dữ liệu — hãy cập nhật quota'}</div>
+                </section>
+              </div>
+              <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--muted)]/20 px-4 py-2.5 text-[11px] text-[var(--muted-fg)] sm:px-5">
+                <span>Cập nhật: {acc.quotaCheckedAt ? new Date(acc.quotaCheckedAt).toLocaleString('vi-VN', { hour12: false }) : 'Chưa có dữ liệu'}{acc.quotaCheckedAt && now-new Date(acc.quotaCheckedAt).getTime()>300000 ? ' · Dữ liệu hơn 5 phút trước' : ''}</span>
+                <span>Thành công gần nhất: {acc.lastSuccessAt ? new Date(acc.lastSuccessAt).toLocaleString('vi-VN', { hour12: false }) : 'Chưa có'}</span>
+              </footer>
+            </article>
+          ))}
         </div>
       </div>
 
@@ -605,22 +601,7 @@ export default function AccountsPage() {
               Quota & Rate Limits
             </h3>
             {detailData.account.quotaSnapshot?.available ? (
-              detailData.account.quotaSnapshot.windows.map((window) => (
-                <div
-                  key={window.name}
-                  className="rounded border border-[var(--border)] p-2 text-xs space-y-1"
-                >
-                  <div>
-                    {window.name}: đã dùng {window.usedPercent}%
-                  </div>
-                  <div className="text-[var(--muted-fg)]">
-                    Reset:{" "}
-                    {window.resetsAt
-                      ? new Date(window.resetsAt).toLocaleString()
-                      : "Nhà cung cấp chưa công bố"}
-                  </div>
-                </div>
-              ))
+              <AccountQuota windows={detailData.account.quotaSnapshot.windows} now={now} />
             ) : (
               <p className="text-xs text-[var(--muted-fg)]">
                 {detailData.account.quotaSnapshot?.note ??

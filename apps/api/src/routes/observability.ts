@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import { hasMinimumRole } from '@nexus/auth';
 import { prisma } from '@nexus/database';
@@ -30,7 +31,10 @@ export function registerObservabilityRoutes(app: FastifyInstance): void {
       _avg: { latencyMs: true },
     });
 
+    const tokenWhere = { periodLabel: 'inference', account: isAdmin ? {} : { ownerId: request.authUser!.id } };
+    const totals = await prisma.usageSnapshot.aggregate({ where: tokenWhere, _sum: { inputTokens: true, outputTokens: true, totalTokens: true, cachedInputTokens: true, reasoningTokens: true }, _count: true });
     return {
+      tokens: { ...totals._sum, measuredRequests: totals._count, source: 'provider-reported', note: 'Only observed inference usage. Missing usage is not estimated; background writes may be lost on crash or overload. Cached input is part of input; reasoning is part of output.' },
       summary: {
         totalTurns,
         completedTurns,
@@ -39,6 +43,14 @@ export function registerObservabilityRoutes(app: FastifyInstance): void {
       },
       snapshots,
     };
+  });
+
+  app.get('/api/v1/usage/tokens', { preHandler: requireAuth }, async request => {
+    const query = z.object({ days: z.coerce.number().int().min(1).max(366).default(30), accountId: z.string().uuid().optional() }).parse(request.query);
+    const where = { periodLabel: 'inference', capturedAt: { gte: new Date(Date.now() - query.days * 86400000) }, ...(query.accountId ? { accountId: query.accountId } : {}), account: { ownerId: request.authUser!.id } };
+    const totals = await prisma.usageSnapshot.aggregate({ where, _sum: { inputTokens: true, outputTokens: true, totalTokens: true, cachedInputTokens: true, reasoningTokens: true }, _count: true });
+    const recent = await prisma.usageSnapshot.findMany({ where, select: { id: true, accountId: true, modelId: true, transport: true, inputTokens: true, outputTokens: true, totalTokens: true, cachedInputTokens: true, reasoningTokens: true, capturedAt: true }, orderBy: { capturedAt: 'desc' }, take: 100 });
+    return { days: query.days, measuredRequests: totals._count, totals: totals._sum, recent, source: 'provider-reported', estimated: false };
   });
 
   app.get('/api/v1/requests', { preHandler: requireAuth }, async (request) => {

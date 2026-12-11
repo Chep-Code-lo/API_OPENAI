@@ -1,3 +1,4 @@
+import { chatTokenUsage, recordTokenUsage, type TokenUsage } from '../services/token-usage.js';
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z, ZodError } from "zod";
@@ -329,6 +330,19 @@ export function registerCompatibleRoutes(
         return { object: "list", data: [...models.values()] };
       });
 
+      api.get('/models/:id', async (request, reply) => {
+        const { id } = z.object({ id: z.string().min(1).max(200) }).parse(request.params);
+        const key = credentials.get(request)!;
+        if (await native.handle(request, reply, key, 'models/' + encodeURIComponent(id))) return reply;
+        const accounts = key.automatic && !key.pinnedAccountId ? key.accountIds : [key.accountId];
+        for (const accountId of accounts) {
+          const auth = await getAuthorizedCodexContext(accountId, key.ownerId, config);
+          const model = (await codexAdapter.listModels(auth)).find(model => model.id === id && !model.isHidden);
+          if (model) return { id: model.id, object: 'model', created: 0, owned_by: 'nexus', capabilities: model.capabilities };
+        }
+        throw new GatewayError({ code: ErrorCode.NOT_FOUND, statusCode: 404, message: 'Model not available on the selected authorized accounts.' });
+      });
+
       const execute = async (
         request: FastifyRequest,
         reply: import("fastify").FastifyReply,
@@ -373,7 +387,16 @@ export function registerCompatibleRoutes(
                     items.push({
                       type: "message",
                       role: message.role,
-                      content: message.content,
+                      content: Array.isArray(message.content) ? message.content.map(part => {
+                        if (part.type === 'text') return { ...part, type: message.role === 'assistant' ? 'output_text' : 'input_text' };
+                        if (part.type === 'image_url') {
+                          const image = part.image_url;
+                          if (!image || typeof image !== 'object' || Array.isArray(image) || typeof (image as Item).url !== 'string') throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Chat Completions image_url must contain a url string.' });
+                          const reference = image as Item;
+                          return { type: 'input_image', image_url: reference.url, ...(reference.detail != null ? { detail: reference.detail } : {}) };
+                        }
+                        return part;
+                      }) : message.content,
                     });
                   for (const call of message.tool_calls ?? [])
                     items.push({
@@ -457,7 +480,7 @@ export function registerCompatibleRoutes(
                 item.content.some(
                   (part) =>
                     !part ||
-                    !["input_text", "output_text", "text"].includes(
+                    !["input_text", "output_text", "text", "input_image"].includes(
                       String((part as Item).type),
                     ),
                 ))
@@ -465,7 +488,7 @@ export function registerCompatibleRoutes(
               throw new GatewayError({
                 code: ErrorCode.INVALID_REQUEST,
                 message:
-                  "This gateway currently supports text input only; images, files, and audio are not supported.",
+                  "The App Server bridge supports text and input_image content; files and audio require a native provider.",
                 statusCode: 400,
               });
             }
@@ -483,6 +506,22 @@ export function registerCompatibleRoutes(
               message: `Unsupported input item: ${String(item.type)}.`,
               statusCode: 400,
             });
+          }
+        }
+        for (const item of items) {
+          if (!Array.isArray(item.content)) continue;
+          for (const part of item.content as Item[]) {
+            if (part.type !== 'input_image') continue;
+            const url = part.image_url;
+            if (typeof url !== 'string' || !url || part.file_id != null) {
+              throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'App Server image input requires image_url with an inline data:image/...;base64 URL or HTTPS URL. Provider file_id references require a native Responses provider.' });
+            }
+            if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\r\n]+$/i.test(url)) {
+              let valid = false;
+              try { const parsed = new URL(url); valid = parsed.protocol === 'https:' && !parsed.username && !parsed.password; } catch {}
+              if (!valid) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Image reference must be an inline image data URL or HTTPS URL, not a local filesystem path.' });
+            }
+            if (part.detail != null && !['auto', 'low', 'high', 'original'].includes(String(part.detail))) throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 400, message: 'Unsupported image detail.' });
           }
         }
         if (
@@ -524,6 +563,7 @@ export function registerCompatibleRoutes(
           string,
           { id: string; index: number; parts: Map<number, string> }
         >();
+        let usage: TokenUsage | undefined;
         const response = (status: string, result: Item[] = output) => ({
           id,
           object: "response",
@@ -533,7 +573,7 @@ export function registerCompatibleRoutes(
           output: result,
           error: null,
           incomplete_details: null,
-          usage: null,
+          usage: usage ?? null,
           parallel_tool_calls: false,
           tool_choice: body.tool_choice ?? "auto",
         });
@@ -679,6 +719,8 @@ export function registerCompatibleRoutes(
             },
           });
           const result = routed.result;
+          usage = result.usage;
+          recordTokenUsage(queueService, routed.accountId, id, body.model, 'app-server', usage);
           beginStream(routed.accountId);
           if (controller.signal.aborted)
             throw new GatewayError({
@@ -820,6 +862,7 @@ export function registerCompatibleRoutes(
           if (body.stream) {
             if (chat) {
               send("", chunk({}, result.calls.length ? "tool_calls" : "stop"));
+              if (parsedChat?.stream_options && (parsedChat.stream_options as Item).include_usage === true) send('', { id, object: 'chat.completion.chunk', created, model: body.model, choices: [], usage: chatTokenUsage(usage) });
               reply.raw.write("data: [DONE]\n\n");
             } else
               send("response.completed", { response: response("completed") });
@@ -830,6 +873,7 @@ export function registerCompatibleRoutes(
             return {
               id,
               object: "chat.completion",
+              usage: chatTokenUsage(usage),
               created,
               model: body.model,
               choices: [
@@ -909,6 +953,10 @@ export function registerCompatibleRoutes(
           });
         },
       );
+      api.post('/responses/input_tokens', { bodyLimit: config.NATIVE_BODY_LIMIT_BYTES }, async (request, reply) => {
+        if (await native.handle(request, reply, credentials.get(request)!, 'responses/input_tokens')) return reply;
+        throw new GatewayError({ code: ErrorCode.INVALID_REQUEST, statusCode: 501, message: 'Exact preflight token counting requires a native provider supporting responses/input_tokens. App Server token usage is reported after inference; no estimate is fabricated.' });
+      });
       api.get("/responses", { websocket: true }, (socket, request) =>
         nativeWebSocket(socket, request, credentials.get(request)!, native),
       );
@@ -932,7 +980,7 @@ export function registerCompatibleRoutes(
       const byResponseId = async (
         request: FastifyRequest,
         reply: import("fastify").FastifyReply,
-        cancel = false,
+        action: "" | "/cancel" | "/input_items" = "",
       ) => {
         const { id } = z
           .object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/) })
@@ -957,7 +1005,7 @@ export function registerCompatibleRoutes(
               accountId: session.accountId,
               pinnedAccountId: session.accountId,
             },
-            `responses/${encodeURIComponent(id)}${cancel ? "/cancel" : ""}`,
+            `responses/${encodeURIComponent(id)}${action}`,
           )
         )
           return reply;
@@ -970,13 +1018,14 @@ export function registerCompatibleRoutes(
       api.get("/responses/:id", (request, reply) =>
         byResponseId(request, reply),
       );
+      api.get("/responses/:id/input_items", (request, reply) => byResponseId(request, reply, "/input_items"));
       api.delete("/responses/:id", (request, reply) =>
         byResponseId(request, reply),
       );
       api.post("/responses/:id/cancel", (request, reply) =>
-        byResponseId(request, reply, true),
+        byResponseId(request, reply, "/cancel"),
       );
-      api.post("/chat/completions", (request, reply) =>
+      api.post("/chat/completions", { bodyLimit: config.NATIVE_BODY_LIMIT_BYTES }, (request, reply) =>
         execute(request, reply, true),
       );
     },

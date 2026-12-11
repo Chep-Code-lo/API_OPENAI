@@ -337,6 +337,12 @@ model RequestLog {
 }
 
 model UsageSnapshot {
+  cachedInputTokens Int?
+  reasoningTokens Int?
+  totalTokens Int?
+  modelId String?
+  transport String?
+
   id                 String   @id @default(uuid()) @db.Uuid
   accountId          String   @db.Uuid
   periodLabel        String
@@ -352,6 +358,7 @@ model UsageSnapshot {
   account CodexAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
   @@index([accountId, capturedAt])
+  @@index([periodLabel, capturedAt])
 }
 
 model RateLimitEvent {

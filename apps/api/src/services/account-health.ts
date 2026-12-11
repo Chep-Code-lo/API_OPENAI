@@ -32,12 +32,12 @@ async function performQuotaRefresh(
         windows: [],
         note: "Provider does not expose quota.",
       };
-  const exhausted = quota.windows.filter((window) => window.usedPercent >= 100);
+  const exhausted = quota.windows.filter((window) => window.usedPercent >= 100 && (!window.resetsAt || new Date(window.resetsAt).getTime() > Date.now()));
   const resets = exhausted
     .map((window) => (window.resetsAt ? new Date(window.resetsAt) : null))
     .filter((date): date is Date => date !== null && date > new Date());
-  await prisma.codexAccount.update({
-    where: { id: accountId },
+  await prisma.codexAccount.updateMany({
+    where: { id: accountId, ownerId, disabled: false, status: { in: ["CONNECTED", "AVAILABLE", "RATE_LIMITED"] } },
     data: {
       quotaSnapshot: quota as unknown as object,
       quotaCheckedAt: new Date(),
